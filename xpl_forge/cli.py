@@ -272,6 +272,19 @@ def cmd_patch_strings(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gui(args: argparse.Namespace) -> int:
+    """Open the desktop app without importing its optional dependencies."""
+
+    from .app import main as app_main
+
+    argv: list[str] = []
+    if args.browser:
+        argv.append("--browser")
+    if args.port:
+        argv.extend(["--port", str(args.port)])
+    return app_main(argv)
+
+
 def cmd_patch_bytes(args: argparse.Namespace) -> int:
     offset = parse_offset(args.offset)
     payload = parse_hex_bytes(args.hex)
@@ -342,6 +355,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_all.add_argument("--include-all", action="store_true", help="Translate every function")
     run_all.add_argument("--max-functions", type=int, default=200, help="Function limit (default 200)")
     run_all.set_defaults(func=cmd_run_all)
+
+    gui = subparsers.add_parser("gui", help="Open the desktop application (requires xpl-forge[app])")
+    gui.add_argument("--browser", action="store_true", help="Open the UI in the default browser")
+    gui.add_argument("--port", type=int, default=0, help="Loopback port (default: pick a free port)")
+    gui.set_defaults(func=cmd_gui)
 
     patch = subparsers.add_parser("patch", help="Quick binary edits without decompilation")
     patch_sub = patch.add_subparsers(dest="patch_command", required=True)

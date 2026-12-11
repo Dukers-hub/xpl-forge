@@ -15,8 +15,23 @@ dependencies = [
     "capstone>=5.0",
 ]
 
+[project.optional-dependencies]
+app = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pywebview>=5.0",
+]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+]
+build = [
+    "pyinstaller>=6.0",
+]
+
 [project.scripts]
 xpl-forge = "xpl_forge.cli:main"
+xpl-forge-app = "xpl_forge.app:main"
 
 [tool.setuptools]
 include-package-data = true
@@ -25,4 +40,4 @@ include-package-data = true
 include = ["xpl_forge*"]
 
 [tool.setuptools.package-data]
-xpl_forge = ["ghidra/*.py", "templates/*"]
+xpl_forge = ["ghidra/*.py", "templates/*", "static/*"]

@@ -1,0 +1,792 @@
+(() => {
+  "use strict";
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+  const state = {
+    pluginPath: "",
+    projectDir: "",
+    upload: null,
+    manifest: null,
+    files: null,
+    settings: null,
+    patchItems: [],
+    job: null,
+    logSource: null,
+    selectedFunction: null,
+  };
+
+  let toastTimer = null;
+
+  document.addEventListener("DOMContentLoaded", init);
+
+  function init() {
+    loadWorkspace();
+    bindTabs();
+    bindWorkspace();
+    bindInspector();
+    bindPipeline();
+    bindCode();
+    bindPatcher();
+    connectLogs();
+    loadSettings().catch(() => {});
+  }
+
+  // -----------------------------------------------------------------------
+  // Helpers
+  // -----------------------------------------------------------------------
+
+  async function api(path, options = {}) {
+    const opts = { ...options };
+    if (opts.body && typeof opts.body !== "string") {
+      opts.body = JSON.stringify(opts.body);
+    }
+    if (opts.body) {
+      opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    }
+    const response = await fetch(path, opts);
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { detail: text };
+      }
+    }
+    if (!response.ok) {
+      const detail = (data && (data.detail || data.error)) || `${response.status} ${response.statusText}`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  function toast(message, kind = "info") {
+    const el = $("#toast");
+    el.textContent = message;
+    el.className = `toast ${kind}`;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 5200);
+  }
+
+  function formatBytes(value) {
+    const number = Number(value) || 0;
+    if (number < 1024) return `${number} B`;
+    if (number < 1024 * 1024) return `${(number / 1024).toFixed(1)} KB`;
+    return `${(number / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function baseName(path) {
+    return String(path || "").split(/[\\/]/).pop() || "";
+  }
+
+  function updateWorkspaceNote() {
+    const note = $("#workspace-note");
+    if (state.upload) {
+      note.textContent = `Upload ready: ${state.upload.name} (run Inspect to save it)`;
+    } else if (state.projectDir) {
+      note.textContent = state.projectDir;
+    } else {
+      note.textContent = "No project loaded";
+    }
+  }
+
+  function loadWorkspace() {
+    state.pluginPath = localStorage.getItem("xpl-forge.plugin") || "";
+    state.projectDir = localStorage.getItem("xpl-forge.project") || "";
+    $("#plugin-path").value = state.pluginPath;
+    $("#project-dir").value = state.projectDir;
+    updateWorkspaceNote();
+  }
+
+  function setPluginPath(path) {
+    state.upload = null;
+    state.pluginPath = String(path || "").trim();
+    $("#plugin-path").value = state.pluginPath;
+    localStorage.setItem("xpl-forge.plugin", state.pluginPath);
+    updateWorkspaceNote();
+  }
+
+  function setProjectDir(path) {
+    state.projectDir = String(path || "").trim();
+    $("#project-dir").value = state.projectDir;
+    localStorage.setItem("xpl-forge.project", state.projectDir);
+    updateWorkspaceNote();
+  }
+
+  function pluginPathForApi() {
+    if (state.upload) {
+      throw new Error("Run Inspect first to save the uploaded file.");
+    }
+    const path = state.pluginPath.trim();
+    if (!path) {
+      throw new Error("Pick a plugin first.");
+    }
+    return path;
+  }
+
+  function projectDirForApi() {
+    const path = state.projectDir.trim();
+    if (!path) {
+      throw new Error("Pick a project directory first.");
+    }
+    return path;
+  }
+
+  function readBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        resolve(result.includes(",") ? result.split(",", 2)[1] : result);
+      };
+      reader.onerror = () => reject(reader.error || new Error("Could not read the file."));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // Tabs and workspace
+  // -----------------------------------------------------------------------
+
+  function bindTabs() {
+    $$(".tab").forEach((button) => {
+      button.addEventListener("click", () => {
+        $$(".tab").forEach((item) => item.classList.remove("active"));
+        button.classList.add("active");
+        $$(".view").forEach((view) => view.classList.remove("active"));
+        const view = $(`#view-${button.dataset.view}`);
+        if (view) view.classList.add("active");
+      });
+    });
+  }
+
+  function bindWorkspace() {
+    $("#plugin-path").addEventListener("input", (event) => {
+      state.upload = null;
+      state.pluginPath = event.target.value;
+      localStorage.setItem("xpl-forge.plugin", state.pluginPath);
+      updateWorkspaceNote();
+    });
+    $("#project-dir").addEventListener("input", (event) => {
+      state.projectDir = event.target.value;
+      localStorage.setItem("xpl-forge.project", state.projectDir);
+      updateWorkspaceNote();
+    });
+    $("#pick-plugin").addEventListener("click", pickPlugin);
+    $("#pick-project").addEventListener("click", pickProject);
+    $("#file-input").addEventListener("change", async (event) => {
+      const file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".xpl")) {
+        toast("Choose a file that ends in .xpl.", "warn");
+        return;
+      }
+      try {
+        const base64 = await readBase64(file);
+        state.upload = { name: file.name, base64 };
+        state.pluginPath = file.name;
+        $("#plugin-path").value = file.name;
+        updateWorkspaceNote();
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+  }
+
+  async function pickPlugin() {
+    try {
+      const bridge = window.pywebview && window.pywebview.api;
+      if (bridge && typeof bridge.pick_file === "function") {
+        const path = await bridge.pick_file();
+        if (path) setPluginPath(path);
+        return;
+      }
+    } catch (error) {
+      toast(error.message || String(error), "error");
+      return;
+    }
+    $("#file-input").click();
+  }
+
+  async function pickProject() {
+    try {
+      const bridge = window.pywebview && window.pywebview.api;
+      if (bridge && typeof bridge.pick_directory === "function") {
+        const path = await bridge.pick_directory();
+        if (path) setProjectDir(path);
+        return;
+      }
+    } catch (error) {
+      toast(error.message || String(error), "error");
+      return;
+    }
+    const path = window.prompt("Project directory", state.projectDir || "");
+    if (path !== null) setProjectDir(path);
+  }
+
+  // -----------------------------------------------------------------------
+  // Inspector
+  // -----------------------------------------------------------------------
+
+  function bindInspector() {
+    $("#inspect-button").addEventListener("click", runInspect);
+  }
+
+  async function runInspect() {
+    const button = $("#inspect-button");
+    button.disabled = true;
+    try {
+      const body = { project_dir: state.projectDir.trim() || undefined };
+      if (state.upload) {
+        body.file_name = state.upload.name;
+        body.content_base64 = state.upload.base64;
+      } else {
+        body.path = pluginPathForApi();
+      }
+      const data = await api("/api/inspect", { method: "POST", body });
+      state.manifest = data.manifest;
+      state.upload = null;
+      setPluginPath(data.manifest.plugin.path);
+      setProjectDir(data.project_dir);
+      renderInspector(data.manifest);
+      toast("Inspection complete.");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderInspector(manifest) {
+    const binary = manifest.binary || {};
+    const plugin = manifest.plugin || {};
+    const entries = manifest.entry_points || {};
+    const summary = [
+      ["Format", `${binary.format || "?"} ${binary.bitness || "?"}-bit`],
+      ["Architecture", binary.arch || "?"],
+      ["Endianness", binary.endianness || "?"],
+      ["Platform", plugin.platform || "?"],
+      ["Artifact", plugin.suggested_artifact || "?"],
+      ["Size", plugin.size_human || formatBytes(plugin.size)],
+      ["SHA-256", String(plugin.sha256 || "").slice(0, 16) || "?"],
+    ];
+    const grid = $("#inspect-summary");
+    grid.replaceChildren();
+    for (const [label, value] of summary) {
+      const card = document.createElement("div");
+      card.className = "summary-card";
+      const labelEl = document.createElement("div");
+      labelEl.className = "label";
+      labelEl.textContent = label;
+      const valueEl = document.createElement("div");
+      valueEl.className = "value";
+      valueEl.textContent = value;
+      card.append(labelEl, valueEl);
+      grid.append(card);
+    }
+
+    const badgeRow = $("#entry-badges");
+    badgeRow.replaceChildren();
+    const required = entries.required || [];
+    const found = new Set(entries.found || []);
+    for (const name of required) {
+      const badge = document.createElement("span");
+      badge.className = `badge ${found.has(name) ? "ok" : "missing"}`;
+      badge.textContent = name;
+      badgeRow.append(badge);
+    }
+
+    const importsBody = $("#imports-body");
+    importsBody.replaceChildren();
+    const imports = Array.isArray(manifest.imports) ? manifest.imports : [];
+    if (!imports.length) {
+      importsBody.append(emptyRow(3, "No imported libraries."));
+    }
+    for (const library of imports) {
+      const row = document.createElement("tr");
+      const name = document.createElement("td");
+      name.className = "mono";
+      name.textContent = library.library || "?";
+      const count = document.createElement("td");
+      count.textContent = String((library.symbols || []).length);
+      const examples = document.createElement("td");
+      examples.className = "mono muted";
+      examples.textContent = (library.symbols || []).slice(0, 6).join(", ") || "—";
+      row.append(name, count, examples);
+      importsBody.append(row);
+    }
+
+    renderStringList($("#datarefs-list"), (manifest.strings || {}).datarefs);
+    renderStringList($("#commands-list"), (manifest.strings || {}).commands);
+
+    const warningList = $("#inspect-warnings");
+    warningList.replaceChildren();
+    const warnings = Array.isArray(manifest.warnings) ? manifest.warnings : [];
+    if (!warnings.length) {
+      const item = document.createElement("li");
+      item.className = "muted";
+      item.textContent = "No warnings.";
+      warningList.append(item);
+    } else {
+      for (const warning of warnings) {
+        const item = document.createElement("li");
+        item.textContent = warning;
+        warningList.append(item);
+      }
+    }
+  }
+
+  function emptyRow(columns, text) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = columns;
+    cell.className = "muted";
+    cell.textContent = text;
+    row.append(cell);
+    return row;
+  }
+
+  function renderStringList(list, values) {
+    list.replaceChildren();
+    const items = Array.isArray(values) ? values : [];
+    if (!items.length) {
+      const item = document.createElement("li");
+      item.className = "muted";
+      item.textContent = "None found.";
+      list.append(item);
+      return;
+    }
+    for (const value of items.slice(0, 500)) {
+      const item = document.createElement("li");
+      item.textContent = String(value);
+      list.append(item);
+    }
+    if (items.length > 500) {
+      const item = document.createElement("li");
+      item.className = "muted";
+      item.textContent = `… ${items.length - 500} more`;
+      list.append(item);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Settings and pipeline
+  // -----------------------------------------------------------------------
+
+  function bindPipeline() {
+    $$("[data-stage]").forEach((button) => {
+      button.addEventListener("click", () => startStage(button.dataset.stage));
+    });
+    $("#save-settings").addEventListener("click", () => persistSettings(false));
+    $("#clear-log").addEventListener("click", () => {
+      $("#log-output").replaceChildren();
+    });
+    $("#refresh-report").addEventListener("click", () => loadBuildReport().catch((error) => toast(error.message, "error")));
+  }
+
+  async function loadSettings() {
+    const data = await api("/api/settings");
+    state.settings = data.settings || {};
+    const settings = state.settings;
+    $("#set-ghidra").value = settings.ghidra_dir || "";
+    $("#set-sdk").value = settings.sdk_dir || "";
+    $("#set-provider").value = settings.llm_provider || "none";
+    $("#set-model").value = settings.llm_model || "";
+    $("#set-openai-url").value = settings.openai_base_url || "";
+    $("#set-anthropic-url").value = settings.anthropic_base_url || "";
+    $("#set-ollama-url").value = settings.ollama_url || "";
+    $("#set-llm-timeout").value = settings.llm_timeout || 180;
+    $("#set-ollama-timeout").value = settings.ollama_timeout || 600;
+    $("#settings-note").textContent = data.config_path ? `Saved in ${data.config_path}` : "Settings loaded.";
+    renderKeys(data.api_keys_present || {});
+  }
+
+  function renderKeys(keys) {
+    const parts = [];
+    parts.push(`OpenAI key: ${keys.openai ? "set" : "missing"}`);
+    parts.push(`Anthropic key: ${keys.anthropic ? "set" : "missing"}`);
+    $("#keys-status").textContent = parts.join(" · ");
+  }
+
+  function collectSettings() {
+    return {
+      ghidra_dir: $("#set-ghidra").value.trim(),
+      sdk_dir: $("#set-sdk").value.trim(),
+      llm_provider: $("#set-provider").value,
+      llm_model: $("#set-model").value.trim(),
+      openai_base_url: $("#set-openai-url").value.trim(),
+      anthropic_base_url: $("#set-anthropic-url").value.trim(),
+      ollama_url: $("#set-ollama-url").value.trim(),
+      llm_timeout: Number($("#set-llm-timeout").value) || 180,
+      ollama_timeout: Number($("#set-ollama-timeout").value) || 600,
+    };
+  }
+
+  async function persistSettings(silent) {
+    const data = await api("/api/settings", { method: "POST", body: collectSettings() });
+    state.settings = data.settings || state.settings;
+    $("#settings-note").textContent = data.config_path ? `Saved in ${data.config_path}` : "Settings saved.";
+    renderKeys(data.api_keys_present || {});
+    if (!silent) toast("Settings saved.");
+    return data.settings;
+  }
+
+  async function startStage(stage) {
+    try {
+      const body = {
+        plugin_path: stage === "decode" || stage === "run-all" ? pluginPathForApi() : undefined,
+        project_dir: state.projectDir.trim() || undefined,
+        ghidra_dir: $("#set-ghidra").value.trim() || undefined,
+        sdk_dir: $("#set-sdk").value.trim() || undefined,
+        auto_fix_retries: 3,
+      };
+      if (stage === "reconstruct" || stage === "build") {
+        body.project_dir = projectDirForApi();
+      }
+      await persistSettings(true);
+      $("#log-output").replaceChildren();
+      const data = await api(`/api/pipeline/${stage}`, { method: "POST", body });
+      state.job = data.job;
+      setStageBusy(true);
+      updateJobState("running", "");
+      toast(`${stage} started.`);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  function setStageBusy(busy) {
+    $$("[data-stage]").forEach((button) => {
+      button.disabled = busy;
+    });
+  }
+
+  function updateJobState(status, error) {
+    const el = $("#job-state");
+    el.className = `job-state ${status || ""}`;
+    el.textContent = error ? `${status}: ${error}` : status || "idle";
+  }
+
+  function appendLog(line, stream = "stdout", kind = "") {
+    const output = $("#log-output");
+    const row = document.createElement("div");
+    row.className = `log-line ${kind || stream || "stdout"}`;
+    row.textContent = String(line);
+    output.append(row);
+    output.scrollTop = output.scrollHeight;
+  }
+
+  function connectLogs() {
+    if (!window.EventSource) return;
+    const source = new EventSource("/api/logs/stream");
+    source.onmessage = (event) => {
+      try {
+        handleLogEvent(JSON.parse(event.data));
+      } catch {
+        // Ignore malformed keep-alive data.
+      }
+    };
+    state.logSource = source;
+  }
+
+  function handleLogEvent(event) {
+    if (event.type === "log") {
+      appendLog(event.line, event.stream || "stdout");
+    } else if (event.type === "error") {
+      appendLog(event.message, "stderr", "error");
+    } else if (event.type === "job") {
+      const job = event.job || state.job;
+      state.job = job;
+      const status = (job && job.status) || event.status || "running";
+      if (status === "running" || status === "started") {
+        setStageBusy(true);
+        updateJobState("running", "");
+        return;
+      }
+      setStageBusy(false);
+      updateJobState(status, (job && job.error) || "");
+      if (status === "success") {
+        toast("Stage finished.");
+        loadBuildReport().catch(() => {});
+      } else {
+        toast((job && job.error) || "Stage failed.", "error");
+      }
+    }
+  }
+
+  async function loadBuildReport() {
+    if (!state.projectDir) return;
+    const data = await api(`/api/project/files?project_dir=${encodeURIComponent(state.projectDir)}`);
+    state.files = data;
+    $("#build-report").textContent = data.build_report || "Run a build to create build_report.md.";
+    if (!state.files || !state.files.plugin_cpp) return;
+    populateCode(data);
+  }
+
+  // -----------------------------------------------------------------------
+  // Code and TODO reviewer
+  // -----------------------------------------------------------------------
+
+  function bindCode() {
+    $("#load-code").addEventListener("click", () => loadProjectFiles().catch((error) => toast(error.message, "error")));
+    $("#show-all-functions").addEventListener("change", populateFunctions);
+    $("#function-select").addEventListener("change", () => {
+      const name = $("#function-select").value;
+      const functions = collectFunctions();
+      state.selectedFunction = functions.find((item) => item.name === name) || null;
+      selectFunction(state.selectedFunction);
+    });
+    $("#pseudo-select").addEventListener("change", showPseudocode);
+    $("#repair-button").addEventListener("click", repairSelectedFunction);
+  }
+
+  async function loadProjectFiles() {
+    const project = projectDirForApi();
+    const data = await api(`/api/project/files?project_dir=${encodeURIComponent(project)}`);
+    state.files = data;
+    populateCode(data);
+    $("#build-report").textContent = data.build_report || "Run a build to create build_report.md.";
+    toast("Project files loaded.");
+  }
+
+  function populateCode(data) {
+    const pseudo = Array.isArray(data.pseudocode) ? data.pseudocode : [];
+    const select = $("#pseudo-select");
+    select.replaceChildren();
+    if (!pseudo.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "No pseudocode files";
+      select.append(option);
+      $("#pseudo-view").textContent = "No pseudocode found. Run decode first.";
+    } else {
+      pseudo.forEach((item, index) => {
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = item.path || item.name;
+        select.append(option);
+      });
+      select.value = "0";
+      showPseudocode();
+    }
+    $("#plugin-cpp").textContent = data.plugin_cpp || "src/plugin.cpp not found. Run reconstruct first.";
+    populateFunctions();
+  }
+
+  function showPseudocode() {
+    const index = Number($("#pseudo-select").value);
+    const pseudo = (state.files && state.files.pseudocode) || [];
+    const item = pseudo[index];
+    $("#pseudo-view").textContent = item ? item.content || "(empty)" : "No file selected.";
+  }
+
+  function collectFunctions() {
+    const cpp = (state.files && state.files.plugin_cpp) || "";
+    const lines = cpp.split("\n");
+    const functions = [];
+    let current = null;
+    for (const line of lines) {
+      const start = line.match(/^\/\/ >>> xpl-forge function: (\S+) @/);
+      if (start) {
+        current = { name: start[1], hasTodo: false, lines: [] };
+        functions.push(current);
+      }
+      if (current) {
+        current.lines.push(line);
+        if (line.includes("TODO: MANUAL_REVIEW")) current.hasTodo = true;
+        if (/^\/\/ <<< xpl-forge function:/.test(line)) current = null;
+      }
+    }
+    return functions;
+  }
+
+  function populateFunctions() {
+    const functions = collectFunctions();
+    const onlyTodos = !$("#show-all-functions").checked;
+    const visible = onlyTodos ? functions.filter((item) => item.hasTodo) : functions;
+    const select = $("#function-select");
+    select.replaceChildren();
+    if (!visible.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = onlyTodos ? "No functions with TODO: MANUAL_REVIEW" : "No functions found";
+      select.append(option);
+      state.selectedFunction = null;
+      $("#repair-button").disabled = true;
+      $("#code-status").textContent = `${functions.length} function block(s)`;
+      return;
+    }
+    visible.forEach((item) => {
+      const option = document.createElement("option");
+      option.value = item.name;
+      option.textContent = item.hasTodo ? `${item.name}  [TODO]` : item.name;
+      select.append(option);
+    });
+    state.selectedFunction = visible[0];
+    select.value = visible[0].name;
+    $("#repair-button").disabled = false;
+    $("#code-status").textContent = `${functions.length} function block(s), ${functions.filter((item) => item.hasTodo).length} with TODO`;
+    selectFunction(state.selectedFunction);
+  }
+
+  function selectFunction(fn) {
+    if (!fn) return;
+    const callgraph = (state.files && state.files.callgraph) || {};
+    const record = (callgraph.functions || []).find((item) => item.name === fn.name) || null;
+    const pseudo = (state.files && state.files.pseudocode) || [];
+    let index = -1;
+    if (record && record.pseudocode) {
+      index = pseudo.findIndex((item) => item.path && item.path.endsWith(record.pseudocode));
+    }
+    if (index < 0) {
+      index = pseudo.findIndex((item) => (item.content || "").includes(fn.name));
+    }
+    if (index >= 0) {
+      $("#pseudo-select").value = String(index);
+      showPseudocode();
+    } else {
+      $("#pseudo-view").textContent = `No pseudocode file matched ${fn.name}.`;
+    }
+  }
+
+  async function repairSelectedFunction() {
+    const fn = state.selectedFunction;
+    if (!fn) return;
+    const button = $("#repair-button");
+    button.disabled = true;
+    try {
+      const data = await api("/api/reconstruct/retry-function", {
+        method: "POST",
+        body: {
+          project_dir: projectDirForApi(),
+          function: fn.name,
+          instructions: $("#repair-instructions").value.trim(),
+        },
+      });
+      if (state.files) state.files.plugin_cpp = data.plugin_cpp;
+      $("#plugin-cpp").textContent = data.plugin_cpp || "";
+      populateFunctions();
+      toast(`Repaired ${fn.name}.`);
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Binary patcher
+  // -----------------------------------------------------------------------
+
+  function bindPatcher() {
+    $("#patch-load").addEventListener("click", () => loadStrings().catch((error) => toast(error.message, "error")));
+    $("#patch-search").addEventListener("input", renderPatchTable);
+    $("#patch-apply").addEventListener("click", applyPatches);
+  }
+
+  async function loadStrings() {
+    const path = pluginPathForApi();
+    const data = await api(`/api/patch/strings?path=${encodeURIComponent(path)}&limit=2000`);
+    state.patchItems = Array.isArray(data.strings) ? data.strings : [];
+    renderPatchTable();
+    $("#patch-status").textContent = `${data.count || state.patchItems.length} string(s) loaded.`;
+  }
+
+  function renderPatchTable() {
+    const body = $("#patch-body");
+    body.replaceChildren();
+    const query = $("#patch-search").value.trim().toLowerCase();
+    const items = state.patchItems.filter((item) => !query || String(item.value).toLowerCase().includes(query));
+    if (!items.length) {
+      body.append(emptyRow(6, "No strings match."));
+      return;
+    }
+    for (const item of items) {
+      const row = document.createElement("tr");
+      row.dataset.index = String(state.patchItems.indexOf(item));
+      row.dataset.old = item.value;
+      row.dataset.max = String(item.max_bytes || item.length || 0);
+
+      const offset = document.createElement("td");
+      offset.className = "mono";
+      offset.textContent = item.offset_hex || `0x${Number(item.offset).toString(16)}`;
+
+      const section = document.createElement("td");
+      section.className = "mono muted";
+      section.textContent = item.section || "";
+
+      const value = document.createElement("td");
+      value.className = "value";
+      value.textContent = item.value;
+
+      const max = document.createElement("td");
+      max.className = "mono";
+      max.textContent = String(item.max_bytes || item.length || 0);
+
+      const edit = document.createElement("td");
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = "New value";
+      input.addEventListener("input", () => updateCounter(input));
+      edit.append(input);
+
+      const counter = document.createElement("td");
+      counter.className = "counter";
+      counter.textContent = `0/${item.max_bytes || item.length || 0}`;
+
+      row.append(offset, section, value, max, edit, counter);
+      body.append(row);
+    }
+  }
+
+  function updateCounter(input) {
+    const row = input.closest("tr");
+    const max = Number(row.dataset.max) || 0;
+    const length = new TextEncoder().encode(input.value).length;
+    const counter = row.querySelector(".counter");
+    counter.textContent = `${length}/${max}`;
+    counter.classList.toggle("over", length > max);
+  }
+
+  async function applyPatches() {
+    const replacements = [];
+    $$("#patch-body tr").forEach((row) => {
+      const input = row.querySelector("input");
+      if (!input || !input.value) return;
+      const oldValue = row.dataset.old;
+      if (input.value === oldValue) return;
+      replacements.push({ old: oldValue, new: input.value });
+    });
+    if (!replacements.length) {
+      toast("Edit at least one string first.", "warn");
+      return;
+    }
+    try {
+      const path = pluginPathForApi();
+      const data = await api("/api/patch/apply", {
+        method: "POST",
+        body: {
+          path,
+          replacements,
+          allow_longer: $("#patch-force").checked,
+        },
+      });
+      const check = data.export_check || {};
+      $("#patch-status").textContent = `${data.changed} byte region(s) updated; exports ${check.all_present ? "OK" : "INCOMPLETE"}.`;
+      $("#patch-output").textContent = data.output || "";
+      if (data.warnings && data.warnings.length) {
+        toast(data.warnings.join(" "), "warn");
+      } else {
+        toast("Patched file written.");
+      }
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+})();

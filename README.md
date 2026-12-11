@@ -11,13 +11,18 @@ compiler errors in a loop, and builds a new plugin with CMake.
 
 ```
 xpl-forge/
-├── pyproject.toml              packaging and the `xpl-forge` entry point
+├── pyproject.toml              packaging and `xpl-forge` / `xpl-forge-app`
 ├── requirements.txt            runtime dependencies: lief, capstone
+├── build_app.py                PyInstaller helper for standalone bundles
 ├── README.md
+├── tests/
+│   └── test_server.py          FastAPI TestClient tests
 └── xpl_forge/
     ├── __init__.py
     ├── __main__.py             `python -m xpl_forge`
-    ├── cli.py                  argparse commands
+    ├── cli.py                  argparse commands (lightweight by default)
+    ├── app.py                  desktop launcher (uvicorn + pywebview)
+    ├── server.py               FastAPI API and SSE log stream
     ├── inspector.py            LIEF metadata, exports, strings, manifest.json
     ├── decoder.py              Ghidra analyzeHeadless wrapper + Capstone fallback
     ├── reconstructor.py        call-graph-ordered C++17 translation and validation
@@ -29,6 +34,10 @@ xpl-forge/
     ├── errors.py               typed errors with actionable messages
     ├── ghidra/
     │   └── ExtractPlugin.py    Ghidra post-script (Jython/PyGhidra compatible)
+    ├── static/
+    │   ├── index.html          offline desktop UI
+    │   ├── app.js              vanilla JavaScript
+    │   └── styles.css          dark developer theme
     └── templates/
         └── CMakeLists.txt.in   cross-platform plugin build
 ```
@@ -64,6 +73,13 @@ python -m pip install -e .
 xpl-forge --version
 ```
 
+The base install stays small: it does not install FastAPI, uvicorn or pywebview.
+Install the desktop UI only when you need it:
+
+```bash
+python -m pip install -e ".[app]"
+```
+
 ## Quick start
 
 ```bash
@@ -96,9 +112,80 @@ xpl-forge build <project_dir> [--sdk-dir DIR] [--auto-fix-retries N] [--generato
 xpl-forge run-all <plugin.xpl> [--ghidra-dir DIR] [--sdk-dir DIR] [--project-dir DIR]
 xpl-forge patch strings <plugin.xpl> [--list] [--replace OLD=NEW] [-o OUT]
 xpl-forge patch bytes <plugin.xpl> --offset 0x1234 --hex deadbeef [-o OUT]
+xpl-forge gui [--browser] [--port PORT]
 ```
 
 The default project directory is `<plugin-stem>-forge` in the current directory.
+
+## Desktop app
+
+The desktop app is an optional front end over the same modules. It adds no work
+to the normal CLI path.
+
+```bash
+python -m pip install -e ".[app]"
+xpl-forge gui
+# or
+xpl-forge-app
+```
+
+The launcher starts uvicorn on a free `127.0.0.1` port and opens a 1360 x 860
+native window with pywebview. Pass `--browser` from a console to use the default
+browser, or `--port 8765` to choose a port. A console launch also opens the
+browser if pywebview cannot start. Closing the native window stops the local
+server.
+
+The UI has four views:
+
+- **Inspector** shows architecture, OS, the five `XPlugin*` exports, imports,
+  DataRefs and commands.
+- **Pipeline & Settings** saves Ghidra, SDK and LLM settings, starts `decode`,
+  `reconstruct`, `build` or `run-all`, and streams stdout, stderr and progress
+  through Server-Sent Events. `build_report.md` is shown below the log.
+- **Code & TODO Reviewer** puts Ghidra pseudocode beside `src/plugin.cpp`, filters
+  `// TODO: MANUAL_REVIEW` functions and can repair one function with optional
+  instructions.
+- **Binary Patcher** searches strings and DataRefs, shows offsets and maximum byte
+  lengths, counts bytes as you type, and exports a validated `*.patched.xpl`.
+
+Settings are stored in `~/.xpl-forge/config.json`. API keys are read from the
+environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and are never written to that
+file. On Linux, the file is written with mode `0600`.
+
+### Standalone executable
+
+Run these commands from the repository root on the target operating system:
+
+```bash
+python -m pip install -e ".[app,build]"
+python build_app.py
+```
+
+| Platform | Launch the build |
+| --- | --- |
+| Windows | Double-click `dist/xpl-forge.exe`. It opens without a console window. |
+| macOS | Open `dist/xpl-forge.app` in Finder. |
+| Linux | Run `./dist/xpl-forge` from a graphical session. |
+
+The build includes Python, the UI, the CMake template, the Ghidra post-script,
+and the Python runtime dependencies. The native window uses the system
+webview. On Windows, install Microsoft Edge WebView2 Runtime if it is missing.
+Ghidra and Java are needed for decompilation to C pseudocode. CMake, a C++
+toolchain, and the X-Plane SDK are needed to build plugins.
+
+Pass `--onedir` to build an executable alongside a support directory. Keep
+that directory together when moving or sharing it. Pass `--console` for
+startup diagnostics or to use `--browser` from a terminal.
+
+### Tests
+
+```bash
+python -m pip install -e ".[app,dev]"
+python -m pytest -q
+```
+
+The tests use FastAPI `TestClient` and a small compiled plugin fixture. They skip
+the binary tests when no C compiler is available.
 
 ## SDK versions and platform builds
 

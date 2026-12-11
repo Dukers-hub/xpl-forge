@@ -25,6 +25,7 @@ from .sdk_reference import find_sdk_include_dirs
 from .util import (
     ensure_dir,
     human_size,
+    package_resource,
     read_json,
     read_text,
     run_command,
@@ -38,7 +39,7 @@ from .util import (
 ARTIFACT_STEMS = {"windows": "win", "macos": "mac", "linux": "lin"}
 PLATFORM_NAMES = {"win32": "windows", "cygwin": "windows", "darwin": "macos", "linux": "linux"}
 
-_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "CMakeLists.txt.in"
+_TEMPLATE_PATH = package_resource("templates", "CMakeLists.txt.in")
 
 _GCC_ERROR_RE = re.compile(
     r"^(?P<file>.+?\.(?:cpp|cc|cxx|c|hpp|h|hxx)):(?P<line>\d+):"

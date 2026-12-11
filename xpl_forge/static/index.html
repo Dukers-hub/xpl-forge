@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>xpl-forge</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">xf</span>
+      <div>
+        <strong>xpl-forge</strong>
+        <span class="brand-sub">X-Plane plugin workbench</span>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="Views">
+      <button class="tab active" data-view="inspector">Inspector</button>
+      <button class="tab" data-view="pipeline">Pipeline &amp; Settings</button>
+      <button class="tab" data-view="code">Code &amp; TODO</button>
+      <button class="tab" data-view="patcher">Binary Patcher</button>
+    </nav>
+    <div class="server-state" id="server-state">local</div>
+  </header>
+
+  <section class="workspace" aria-label="Workspace">
+    <div class="field grow">
+      <label for="plugin-path">Plugin</label>
+      <div class="input-row">
+        <input id="plugin-path" type="text" placeholder="Path to win.xpl, mac.xpl or lin.xpl" autocomplete="off">
+        <button class="btn" id="pick-plugin" type="button">Pick file</button>
+      </div>
+      <input id="file-input" type="file" accept=".xpl" hidden>
+    </div>
+    <div class="field grow">
+      <label for="project-dir">Project directory</label>
+      <div class="input-row">
+        <input id="project-dir" type="text" placeholder="Defaults to <plugin>-forge" autocomplete="off">
+        <button class="btn" id="pick-project" type="button">Pick folder</button>
+      </div>
+    </div>
+    <div class="workspace-note" id="workspace-note">No project loaded</div>
+  </section>
+
+  <main>
+    <section class="view active" id="view-inspector">
+      <div class="view-head">
+        <div>
+          <h1>Inspector</h1>
+          <p class="muted">Read the binary, required exports, imports and X-Plane strings.</p>
+        </div>
+        <button class="btn primary" id="inspect-button" type="button">Inspect plugin</button>
+      </div>
+
+      <div class="summary-grid" id="inspect-summary">
+        <div class="empty">Pick a plugin, then run the inspector.</div>
+      </div>
+
+      <div class="panel">
+        <h2>XPlugin entry points</h2>
+        <div class="badge-row" id="entry-badges"><span class="muted">No manifest yet.</span></div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <h2>Imports</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Library</th><th>Symbols</th><th>Examples</th></tr></thead>
+              <tbody id="imports-body"><tr><td colspan="3" class="muted">No manifest yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Warnings</h2>
+          <ul class="plain-list" id="inspect-warnings"><li class="muted">No warnings.</li></ul>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <h2>DataRefs</h2>
+          <ul class="code-list" id="datarefs-list"><li class="muted">No manifest yet.</li></ul>
+        </div>
+        <div class="panel">
+          <h2>Commands</h2>
+          <ul class="code-list" id="commands-list"><li class="muted">No manifest yet.</li></ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-pipeline">
+      <div class="view-head">
+        <div>
+          <h1>Pipeline &amp; Settings</h1>
+          <p class="muted">Run stages in a worker thread and watch live output.</p>
+        </div>
+        <div class="button-row">
+          <button class="btn" data-stage="decode" type="button">Decode</button>
+          <button class="btn" data-stage="reconstruct" type="button">Reconstruct</button>
+          <button class="btn" data-stage="build" type="button">Build</button>
+          <button class="btn primary" data-stage="run-all" type="button">Run All</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <span class="muted small" id="settings-note">Loading...</span>
+        </div>
+        <div class="form-grid">
+          <label>Ghidra directory<input id="set-ghidra" type="text" placeholder="C:\ghidra_11.3_PUBLIC"></label>
+          <label>X-Plane SDK directory<input id="set-sdk" type="text" placeholder="C:\X-Plane-SDK"></label>
+          <label>LLM provider
+            <select id="set-provider">
+              <option value="none">none (offline heuristics)</option>
+              <option value="openai">openai</option>
+              <option value="anthropic">anthropic</option>
+              <option value="ollama">ollama</option>
+            </select>
+          </label>
+          <label>Model<input id="set-model" type="text" placeholder="Provider default"></label>
+          <label>OpenAI base URL<input id="set-openai-url" type="text" placeholder="https://api.openai.com/v1"></label>
+          <label>Anthropic base URL<input id="set-anthropic-url" type="text" placeholder="https://api.anthropic.com"></label>
+          <label>Ollama URL<input id="set-ollama-url" type="text" placeholder="http://127.0.0.1:11434"></label>
+          <label>LLM timeout (s)<input id="set-llm-timeout" type="number" min="1" step="1" value="180"></label>
+          <label>Ollama timeout (s)<input id="set-ollama-timeout" type="number" min="1" step="1" value="600"></label>
+        </div>
+        <div class="button-row">
+          <button class="btn primary" id="save-settings" type="button">Save settings</button>
+          <span class="muted small" id="keys-status"></span>
+        </div>
+      </div>
+
+      <div class="panel terminal-panel">
+        <div class="panel-head">
+          <h2>Live output</h2>
+          <div class="button-row">
+            <span class="job-state" id="job-state">idle</span>
+            <button class="btn small" id="clear-log" type="button">Clear</button>
+          </div>
+        </div>
+        <pre class="terminal" id="log-output" aria-live="polite"></pre>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Build report</h2>
+          <button class="btn small" id="refresh-report" type="button">Refresh</button>
+        </div>
+        <pre class="report" id="build-report">Run a build to create build_report.md.</pre>
+      </div>
+    </section>
+
+    <section class="view" id="view-code">
+      <div class="view-head">
+        <div>
+          <h1>Code &amp; TODO Reviewer</h1>
+          <p class="muted">Compare Ghidra pseudocode with reconstructed C++17.</p>
+        </div>
+        <div class="button-row">
+          <label class="check"><input id="show-all-functions" type="checkbox"> Show all functions</label>
+          <button class="btn" id="load-code" type="button">Load project</button>
+        </div>
+      </div>
+
+      <div class="review-toolbar">
+        <label>Function
+          <select id="function-select"><option value="">No project loaded</option></select>
+        </label>
+        <label class="grow">Repair instructions
+          <input id="repair-instructions" type="text" placeholder="Optional: describe the intended behaviour">
+        </label>
+        <button class="btn primary" id="repair-button" type="button" disabled>Repair Function</button>
+      </div>
+
+      <div class="split-pane">
+        <div class="pane">
+          <div class="pane-head">
+            <h2>Pseudocode</h2>
+            <select id="pseudo-select"><option value="">No file</option></select>
+          </div>
+          <pre class="code-view" id="pseudo-view">Load a project to see pseudocode.</pre>
+        </div>
+        <div class="pane">
+          <div class="pane-head">
+            <h2>Reconstructed C++17</h2>
+            <span class="muted small" id="code-status"></span>
+          </div>
+          <pre class="code-view" id="plugin-cpp">Load a project to see src/plugin.cpp.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-patcher">
+      <div class="view-head">
+        <div>
+          <h1>Binary Patcher</h1>
+          <p class="muted">Replace DataRefs and commands without growing the binary.</p>
+        </div>
+        <div class="button-row">
+          <button class="btn" id="patch-load" type="button">Load strings</button>
+          <button class="btn primary" id="patch-apply" type="button">Export patched .xpl</button>
+        </div>
+      </div>
+
+      <div class="patch-toolbar">
+        <label class="grow">Search
+          <input id="patch-search" type="search" placeholder="Filter by value, DataRef or command">
+        </label>
+        <label class="check"><input id="patch-force" type="checkbox"> Allow longer replacement</label>
+      </div>
+
+      <div class="panel">
+        <div class="table-wrap tall">
+          <table class="patch-table">
+            <thead>
+              <tr><th>Offset</th><th>Section</th><th>Current value</th><th>Max bytes</th><th>New value</th><th>Length</th></tr>
+            </thead>
+            <tbody id="patch-body"><tr><td colspan="6" class="muted">Load strings from a plugin.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="patch-footer">
+          <span class="muted" id="patch-status">No patch yet.</span>
+          <span class="muted small" id="patch-output"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

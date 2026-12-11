@@ -21,6 +21,7 @@ from .inspector import describe_binary
 from .sdk_reference import REQUIRED_ENTRY_POINTS
 from .util import (
     ensure_dir,
+    package_resource,
     read_text,
     run_command,
     sha256_file,
@@ -32,14 +33,9 @@ from .util import (
 )
 
 GHIDRA_SCRIPT_NAME = "ExtractPlugin.py"
-GHIDRA_SCRIPT_DIR = Path(__file__).resolve().parent / "ghidra"
+GHIDRA_SCRIPT_DIR = package_resource("ghidra")
 
-_GHIDRA_EXE_CANDIDATES = (
-    "support/analyzeHeadless.bat",
-    "support/analyzeHeadless",
-    "analyzeHeadless.bat",
-    "analyzeHeadless",
-)
+_GHIDRA_LAUNCHER = "analyzeHeadless.bat" if os.name == "nt" else "analyzeHeadless"
 
 _CODE_SECTION_NAMES = {".text", "__text", ".init", ".fini", ".plt", "__stubs", "__init"}
 
@@ -81,25 +77,18 @@ def find_analyze_headless(ghidra_dir: str | Path | None = None) -> str | None:
             roots.append(Path(value))
 
     for root in roots:
-        for relative in _GHIDRA_EXE_CANDIDATES:
-            candidate = root / relative
-            if candidate.is_file():
-                return str(candidate)
-        # The user may have passed the support directory itself.
-        for name in ("analyzeHeadless.bat", "analyzeHeadless"):
-            candidate = root / name
+        for directory in (root / "support", root):
+            candidate = directory / _GHIDRA_LAUNCHER
             if candidate.is_file():
                 return str(candidate)
 
-    return which_first(["analyzeHeadless.bat", "analyzeHeadless"])
+    return which_first([_GHIDRA_LAUNCHER])
 
 
 def _ghidra_command(executable: str) -> list[str]:
-    """Wrap a Ghidra launcher so Windows batch files can run without a shell."""
+    """Use Bash when a Unix launcher does not have its executable bit set."""
 
-    if executable.lower().endswith((".bat", ".cmd")):
-        return ["cmd", "/c", executable]
-    if not os.access(executable, os.X_OK):
+    if os.name != "nt" and not os.access(executable, os.X_OK):
         return ["bash", executable]
     return [executable]
 

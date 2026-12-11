@@ -18,6 +18,13 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 # Files and JSON
 # ---------------------------------------------------------------------------
 
+def package_resource(*parts: str) -> Path:
+    """Resolve a packaged file in an installation or a PyInstaller bundle."""
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    package_dir = Path(bundle_dir) / "xpl_forge" if bundle_dir else Path(__file__).resolve().parent
+    return package_dir.joinpath(*parts)
+
+
 def utc_now_iso() -> str:
     """Return the current UTC time as an ISO-8601 string."""
 
@@ -211,18 +218,42 @@ def run_command(
     """
 
     merged_env = os.environ.copy()
+    creationflags = 0
+    if getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            creationflags = subprocess.CREATE_NO_WINDOW
+        elif sys.platform.startswith("linux"):
+            # PyInstaller's libraries are for this process, not system tools.
+            original = merged_env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original is None:
+                merged_env.pop("LD_LIBRARY_PATH", None)
+            else:
+                merged_env["LD_LIBRARY_PATH"] = original
     if env:
         merged_env.update({str(key): str(value) for key, value in env.items()})
 
+    launch_args: str | list[str] = list(command)
+    if sys.platform == "win32" and Path(command[0]).suffix.lower() in {".bat", ".cmd"}:
+        # CMD /s removes the outer quotes. Expand each quoted argument once so
+        # spaces and CMD metacharacters in paths survive the batch invocation.
+        placeholders = []
+        for index, argument in enumerate(command):
+            key = f"XPL_FORGE_BATCH_ARG_{index}"
+            merged_env[key] = argument
+            placeholders.append(f'"%{key}%"')
+        invocation = " ".join(placeholders)
+        launch_args = f'cmd.exe /d /v:off /s /c "{invocation}"'
+
     try:
         completed = subprocess.run(
-            list(command),
+            launch_args,
             cwd=str(cwd) if cwd is not None else None,
             env=merged_env,
             capture_output=True,
             text=True,
             errors="replace",
             timeout=timeout,
+            creationflags=creationflags,
         )
     except FileNotFoundError as exc:
         return CommandResult(command=command, returncode=127, stdout="", stderr=str(exc))
