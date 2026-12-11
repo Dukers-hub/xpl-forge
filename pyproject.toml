@@ -40,4 +40,4 @@ include-package-data = true
 include = ["xpl_forge*"]
 
 [tool.setuptools.package-data]
-xpl_forge = ["ghidra/*.py", "templates/*", "static/*"]
+xpl_forge = ["ghidra/ExtractPlugin.java", "templates/*", "static/*"]

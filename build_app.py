@@ -69,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     data = (
         (ROOT / "xpl_forge" / "static", "xpl_forge/static"),
         (ROOT / "xpl_forge" / "templates", "xpl_forge/templates"),
-        (ROOT / "xpl_forge" / "ghidra" / "ExtractPlugin.py", "xpl_forge/ghidra"),
+        (ROOT / "xpl_forge" / "ghidra" / "ExtractPlugin.java", "xpl_forge/ghidra"),
     )
     for source, destination in data:
         command.extend(["--add-data", f"{source}{DATA_SEP}{destination}"])

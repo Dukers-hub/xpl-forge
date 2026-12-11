@@ -26,13 +26,12 @@ from .util import (
     read_text,
     run_command,
     sha256_file,
-    truncate,
     utc_now_iso,
     write_json,
     write_text,
 )
 
-GHIDRA_SCRIPT_NAME = "ExtractPlugin.py"
+GHIDRA_SCRIPT_NAME = "ExtractPlugin.java"
 GHIDRA_SCRIPT_DIR = package_resource("ghidra")
 _WINDOWS = os.name == "nt"
 _GHIDRA_BATCH_PATH_CHARS = frozenset("()&^")
@@ -124,15 +123,13 @@ def decode_plugin(
                 )
                 _write_index(result, source, info)
                 return result
-            log_tail = truncate(read_text(log_path) if log_path and log_path.is_file() else "", 3000)
+            log_tail = _ghidra_log_tail(log_path)
             warnings.append("Ghidra finished but produced no functions.")
         except (ToolNotFoundError, InvalidBinaryError):
             raise
         except Exception as exc:
             warnings.append(f"Ghidra decompilation failed: {exc}")
-            log_file = output_dir / "ghidra.log"
-            if log_file.is_file():
-                log_tail = truncate(read_text(log_file), 3000)
+            log_tail = _ghidra_log_tail(output_dir / "ghidra.log")
     else:
         warnings.append(
             "Ghidra was not found. Use Auto-Install Ghidra in Settings or set --ghidra-dir."
@@ -198,6 +195,12 @@ def _write_index(result: DecodeResult, source: Path, info: dict[str, Any]) -> No
 # ---------------------------------------------------------------------------
 # Ghidra backend
 # ---------------------------------------------------------------------------
+
+def _ghidra_log_tail(log_path: Path) -> str:
+    if not log_path.is_file():
+        return ""
+    return "\n".join(read_text(log_path).rstrip("\r\n").splitlines()[-40:])
+
 
 def _unsafe_ghidra_path(path: str | Path) -> bool:
     return any(character in _GHIDRA_BATCH_PATH_CHARS for character in str(path))
@@ -282,13 +285,14 @@ def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float)
         if result.returncode != 0:
             raise ToolNotFoundError(
                 f"Ghidra failed with exit code {result.returncode}. See {log_path}.\n"
-                + truncate(result.output, 1500)
+                f"Ghidra log tail:\n{_ghidra_log_tail(log_path)}"
             )
 
         if not (ghidra_output / "callgraph.json").is_file():
             raise ToolNotFoundError(
                 "Ghidra did not write callgraph.json. Check that the post-script ran and that "
-                "the binary is a supported format. See " + str(log_path)
+                f"the binary is a supported format. See {log_path}.\n"
+                f"Ghidra log tail:\n{_ghidra_log_tail(log_path)}"
             )
         if _WINDOWS:
             _copy_ghidra_outputs(ghidra_output, output_dir)

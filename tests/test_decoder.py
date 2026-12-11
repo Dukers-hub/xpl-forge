@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from xpl_forge import decoder
+from xpl_forge.errors import ToolNotFoundError
 from xpl_forge.util import CommandResult
 
 
@@ -27,7 +28,7 @@ def test_windows_ghidra_stages_paths(tmp_path, monkeypatch, folder, filename, un
     plugin.write_bytes(b"mock plugin")
     scripts = tmp_path / "Scripts (1)"
     scripts.mkdir()
-    (scripts / decoder.GHIDRA_SCRIPT_NAME).write_text("# test post-script", encoding="utf-8")
+    (scripts / "ExtractPlugin.java").write_text("// test post-script", encoding="utf-8")
 
     monkeypatch.setattr(decoder, "_WINDOWS", True)
     monkeypatch.setattr(decoder, "GHIDRA_SCRIPT_DIR", scripts)
@@ -46,11 +47,13 @@ def test_windows_ghidra_stages_paths(tmp_path, monkeypatch, folder, filename, un
         project_parent = Path(command[1])
         imported = Path(command[command.index("-import") + 1])
         script_dir = Path(command[command.index("-scriptPath") + 1])
-        staged_output = Path(command[command.index("-postScript") + 2])
+        script_flag = command.index("-postScript")
+        assert command[script_flag + 1] == "ExtractPlugin.java"
+        staged_output = Path(command[script_flag + 2])
         for path in (cwd, project_parent, imported, script_dir, staged_output):
             assert not any(character in str(path) for character in "()&^")
         assert project_parent.parent == script_dir.parent == staged_output.parent == cwd
-        assert (script_dir / decoder.GHIDRA_SCRIPT_NAME).is_file()
+        assert (script_dir / "ExtractPlugin.java").is_file()
         assert imported.read_bytes() == plugin.read_bytes()
         if "(1)" in folder:
             assert imported.parent == cwd
@@ -78,3 +81,29 @@ def test_windows_ghidra_stages_paths(tmp_path, monkeypatch, folder, filename, un
     assert "stub completed" in result.log_path.read_text(encoding="utf-8")
     assert json.loads(result.index_path.read_text(encoding="utf-8"))["source"] == str(plugin)
     assert len(workspaces) == 1 and not workspaces[0].exists()
+
+
+@pytest.mark.parametrize("exit_code", [1, 0])
+def test_ghidra_error_reports_last_40_log_lines(tmp_path, monkeypatch, exit_code):
+    plugin = tmp_path / "plugin.xpl"
+    plugin.touch()
+    output = tmp_path / "decompiled"
+    output.mkdir()
+    stdout = "\n".join(f"startup line {index}" for index in range(60))
+    stack = ["ERROR: Java post-script failed"] + [
+        f"\tat example.ExtractPlugin.readFunction(ExtractPlugin.java:{index})"
+        for index in range(39)
+    ]
+    stderr = "\n".join(stack) + "\n"
+    monkeypatch.setattr(decoder, "_WINDOWS", False)
+    monkeypatch.setattr(
+        decoder, "run_command",
+        lambda command, **kwargs: CommandResult(command, exit_code, stdout, stderr),
+    )
+
+    with pytest.raises(ToolNotFoundError) as error:
+        decoder._run_ghidra("analyzeHeadless", plugin, output, timeout=60)
+
+    log = (output / "ghidra.log").read_text(encoding="utf-8")
+    assert "startup line 0" in log
+    assert str(error.value).split("Ghidra log tail:\n", 1)[1].splitlines() == stack

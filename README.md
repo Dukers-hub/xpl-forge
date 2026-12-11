@@ -33,7 +33,7 @@ xpl-forge/
     ├── util.py                 files, JSON, strings, subprocess helpers
     ├── errors.py               typed errors with actionable messages
     ├── ghidra/
-    │   └── ExtractPlugin.py    Ghidra post-script (Jython/PyGhidra compatible)
+    │   └── ExtractPlugin.java  Ghidra post-script
     ├── static/
     │   ├── index.html          offline desktop UI
     │   ├── app.js              vanilla JavaScript
@@ -59,9 +59,9 @@ The tool also needs:
 - **The X-Plane SDK 3.0 or newer.** Download it from
   <https://developer.x-plane.com/sdk/plugin-sdk-downloads/> and keep the
   `CHeaders` and `Libraries` folders.
-- **Ghidra 10.x or 11.x** with Jython support for C pseudocode. Without Ghidra,
-  the decoder uses Capstone and writes assembly only; the reconstructor then
-  creates safe stubs instead of translating code.
+- **Ghidra 10.x, 11.x, or 12.x** with the JDK required by your Ghidra version.
+  The Java post-script exports C pseudocode using Ghidra's built-in script
+  runner. Without Ghidra, the decoder uses Capstone and writes assembly only.
 - Optional: an LLM provider (OpenAI, Anthropic or a local Ollama server). Without
   one, xpl-forge uses offline heuristics and marks every function for review.
 
@@ -332,8 +332,8 @@ when you know the layout.
 - `No XPLM headers found`: pass the SDK root that contains `CHeaders/XPLM/XPLMPlugin.h`.
 - `Ghidra analyzeHeadless was not found`: use **Auto-Install Ghidra** in the
   desktop app, pass `--ghidra-dir`, or set `GHIDRA_HOME`.
-- Ghidra script errors: check `decompiled/ghidra.log`. Ghidra needs Jython script
-  support; the decoder falls back to Capstone if Ghidra fails.
+- Ghidra script errors: check the last 40 lines shown in the error or open
+  `decompiled/ghidra.log` for the full output.
 - `No LLM provider is configured`: set a provider, or accept offline heuristics.
 - Link errors with `XPLM_64.lib` / `XPLM.framework` / `libXPLM_64.so`: check that
   the SDK is the 64-bit X-Plane 12 SDK, that `--sdk-dir` points at the SDK root
