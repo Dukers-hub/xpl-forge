@@ -1,0 +1,193 @@
+cmake_minimum_required(VERSION 3.20)
+
+# X-Plane 12 supports Intel and Apple Silicon Macs. Build Universal2 by default
+# so one mac.xpl runs on both. Override with -DCMAKE_OSX_ARCHITECTURES=arm64 or
+# -DCMAKE_OSX_ARCHITECTURES=x86_64.
+if(APPLE AND NOT DEFINED CMAKE_OSX_ARCHITECTURES)
+  set(CMAKE_OSX_ARCHITECTURES "x86_64;arm64" CACHE STRING "macOS architecture(s) for X-Plane 12" FORCE)
+endif()
+
+project(@PROJECT_NAME@ LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# ---------------------------------------------------------------------------
+# X-Plane SDK discovery
+# ---------------------------------------------------------------------------
+if(NOT XPLANE_SDK_DIR)
+  if(DEFINED ENV{XPLANE_SDK_DIR} AND NOT "$ENV{XPLANE_SDK_DIR}" STREQUAL "")
+    set(XPLANE_SDK_DIR "$ENV{XPLANE_SDK_DIR}")
+  endif()
+endif()
+if(NOT XPLANE_SDK_DIR)
+  message(FATAL_ERROR
+    "X-Plane SDK not found. Pass -DXPLANE_SDK_DIR=<sdk root> or set the XPLANE_SDK_DIR environment variable. "
+    "Download the SDK from https://developer.x-plane.com/sdk/plugin-sdk-downloads/")
+endif()
+get_filename_component(XPLANE_SDK_DIR "${XPLANE_SDK_DIR}" ABSOLUTE)
+
+find_path(XPLM_INCLUDE_DIR
+  NAMES XPLMPlugin.h
+  HINTS "${XPLANE_SDK_DIR}" "${XPLANE_SDK_DIR}/SDK"
+  PATH_SUFFIXES CHeaders/XPLM include include/XPLM CHeaders
+  NO_DEFAULT_PATH)
+if(NOT XPLM_INCLUDE_DIR)
+  message(FATAL_ERROR "XPLM headers not found under ${XPLANE_SDK_DIR}. Expected CHeaders/XPLM/XPLMPlugin.h.")
+endif()
+
+find_path(XPWIDGETS_INCLUDE_DIR
+  NAMES XPWidgets.h
+  HINTS "${XPLANE_SDK_DIR}" "${XPLANE_SDK_DIR}/SDK"
+  PATH_SUFFIXES CHeaders/Widgets include/Widgets CHeaders Widgets
+  NO_DEFAULT_PATH)
+if(NOT XPWIDGETS_INCLUDE_DIR)
+  message(WARNING "XPWidgets headers not found under ${XPLANE_SDK_DIR}; widget code may not compile.")
+endif()
+
+if(WIN32)
+  set(_xplm_names XPLM_64 XPLM)
+  set(_widget_names XPWidgets_64 XPWidgets)
+  set(_lib_suffixes Libraries/Win Libraries/Win64 SDK/Libraries/Win lib/Win)
+elseif(APPLE)
+  set(_xplm_names XPLM_64 XPLM)
+  set(_widget_names XPWidgets_64 XPWidgets)
+  set(_lib_suffixes Libraries/Mac Libraries/Mac64 SDK/Libraries/Mac lib/Mac)
+else()
+  set(_xplm_names XPLM_64 XPLM)
+  set(_widget_names XPWidgets_64 XPWidgets)
+  set(_lib_suffixes Libraries/Lin Libraries/Linux SDK/Libraries/Lin lib lib64)
+endif()
+
+find_library(XPLM_LIBRARY
+  NAMES ${_xplm_names}
+  HINTS "${XPLANE_SDK_DIR}" "${XPLANE_SDK_DIR}/SDK"
+  PATH_SUFFIXES ${_lib_suffixes}
+  NO_DEFAULT_PATH)
+if(NOT XPLM_LIBRARY)
+  if(APPLE)
+    message(WARNING
+      "XPLM library not found under ${XPLANE_SDK_DIR}. The plugin will use "
+      "-undefined dynamic_lookup and X-Plane will resolve XPLM symbols at load time.")
+  else()
+    message(FATAL_ERROR "XPLM library not found under ${XPLANE_SDK_DIR}. Looked for ${_xplm_names} in ${_lib_suffixes}.")
+  endif()
+endif()
+
+find_library(XPWIDGETS_LIBRARY
+  NAMES ${_widget_names}
+  HINTS "${XPLANE_SDK_DIR}" "${XPLANE_SDK_DIR}/SDK"
+  PATH_SUFFIXES ${_lib_suffixes}
+  NO_DEFAULT_PATH)
+if(NOT XPWIDGETS_LIBRARY)
+  message(WARNING "XPWidgets library not found under ${XPLANE_SDK_DIR}; linking XPLM only.")
+endif()
+
+# ---------------------------------------------------------------------------
+# Plugin target
+# ---------------------------------------------------------------------------
+file(GLOB PLUGIN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+if(NOT PLUGIN_SOURCES)
+  message(FATAL_ERROR "No C++ sources in ${CMAKE_CURRENT_SOURCE_DIR}/src. Run 'xpl-forge reconstruct' first.")
+endif()
+
+add_library(xplforge_plugin SHARED ${PLUGIN_SOURCES})
+target_include_directories(xplforge_plugin PRIVATE "${XPLM_INCLUDE_DIR}")
+if(XPWIDGETS_INCLUDE_DIR)
+  target_include_directories(xplforge_plugin PRIVATE "${XPWIDGETS_INCLUDE_DIR}")
+endif()
+
+# ---------------------------------------------------------------------------
+# X-Plane SDK level and platform macros
+#
+# The XPLMxxx macros are cumulative. Defining XPLM430 makes every API level up
+# to XPLM430 available, exactly like the official SDK samples do. The SDK
+# headers also need IBM/APL/LIN to choose calling conventions and export
+# attributes.
+# ---------------------------------------------------------------------------
+set(XPL_FORGE_XPLM_VERSION_DEFINES
+  XPLM200=1
+  XPLM210=1
+  XPLM300=1
+  XPLM301=1
+  XPLM303=1
+  XPLM400=1
+  XPLM411=1
+  XPLM420=1
+  XPLM430=1
+)
+
+if(WIN32)
+  set(XPL_FORGE_PLATFORM_DEFINES IBM=1)
+elseif(APPLE)
+  set(XPL_FORGE_PLATFORM_DEFINES APL=1)
+else()
+  set(XPL_FORGE_PLATFORM_DEFINES LIN=1)
+endif()
+
+target_compile_definitions(xplforge_plugin PRIVATE
+  ${XPL_FORGE_PLATFORM_DEFINES}
+  ${XPL_FORGE_XPLM_VERSION_DEFINES}
+)
+
+# ---------------------------------------------------------------------------
+# Linking
+# ---------------------------------------------------------------------------
+option(XPL_FORGE_MACOS_DYNAMIC_LOOKUP
+  "Do not link XPLM on macOS; resolve XPLM symbols at load time" OFF)
+
+function(xpl_forge_link_framework target library framework_name)
+  get_filename_component(_xpl_forge_lib "${library}" ABSOLUTE)
+  if(_xpl_forge_lib MATCHES "\\.framework")
+    # Handles both /path/XPLM.framework and /path/XPLM.framework/XPLM.
+    string(REGEX REPLACE "/[^/]+\\.framework.*$" "" _xpl_forge_fw_parent "${_xpl_forge_lib}")
+    target_link_directories(${target} PRIVATE "${_xpl_forge_fw_parent}")
+    target_link_libraries(${target} PRIVATE "-framework ${framework_name}")
+  else()
+    target_link_libraries(${target} PRIVATE "${library}")
+  endif()
+endfunction()
+
+if(APPLE)
+  if(XPL_FORGE_MACOS_DYNAMIC_LOOKUP OR NOT XPLM_LIBRARY)
+    message(STATUS "xpl-forge: resolving XPLM symbols with -undefined dynamic_lookup")
+    target_link_options(xplforge_plugin PRIVATE "-undefined" "dynamic_lookup")
+    if(XPWIDGETS_LIBRARY)
+      xpl_forge_link_framework(xplforge_plugin "${XPWIDGETS_LIBRARY}" XPWidgets)
+    endif()
+  else()
+    xpl_forge_link_framework(xplforge_plugin "${XPLM_LIBRARY}" XPLM)
+    if(XPWIDGETS_LIBRARY)
+      xpl_forge_link_framework(xplforge_plugin "${XPWIDGETS_LIBRARY}" XPWidgets)
+    endif()
+  endif()
+else()
+  target_link_libraries(xplforge_plugin PRIVATE "${XPLM_LIBRARY}")
+  if(XPWIDGETS_LIBRARY)
+    target_link_libraries(xplforge_plugin PRIVATE "${XPWIDGETS_LIBRARY}")
+  endif()
+endif()
+
+# Linux: X-Plane resolves the XPLM symbols when it loads the plugin. Keep the
+# link successful even when the SDK library is absent or incomplete.
+if(UNIX AND NOT APPLE)
+  target_link_options(xplforge_plugin PRIVATE "-Wl,--allow-shlib-undefined")
+endif()
+
+if(MSVC)
+  target_compile_options(xplforge_plugin PRIVATE /W4 /permissive-)
+  target_compile_definitions(xplforge_plugin PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(xplforge_plugin PRIVATE
+    -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+endif()
+
+set_target_properties(xplforge_plugin PROPERTIES
+  PREFIX ""
+  SUFFIX ".xpl"
+  OUTPUT_NAME "@OUTPUT_NAME@"
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)

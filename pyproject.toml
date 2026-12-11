@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xpl-forge"
+version = "0.1.0"
+description = "Inspect, decompile, reconstruct and rebuild X-Plane .xpl plugins"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "xpl-forge contributors" }]
+dependencies = [
+    "lief>=0.14",
+    "capstone>=5.0",
+]
+
+[project.scripts]
+xpl-forge = "xpl_forge.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["xpl_forge*"]
+
+[tool.setuptools.package-data]
+xpl_forge = ["ghidra/*.py", "templates/*"]
