@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterable
 from . import TOOL_NAME, __version__
 from .errors import SDKNotFoundError, ToolNotFoundError
 from .inspector import quick_export_check
-from .sdk_reference import find_sdk_include_dirs
+from .sdk_reference import find_sdk_include_dirs, resolve_sdk_dir
 from .util import (
     ensure_dir,
     human_size,
@@ -411,7 +411,7 @@ class Compiler:
         progress: Callable[[str], None] | None = None,
     ) -> None:
         self.project_dir = Path(project_dir)
-        self.sdk_dir = self._resolve_sdk_dir(sdk_dir)
+        self.sdk_dir = resolve_sdk_dir(sdk_dir)
         self.build_dir = Path(build_dir) if build_dir else self.project_dir / "build"
         self.generator = generator
         self.progress = progress or (lambda _message: None)
@@ -425,13 +425,6 @@ class Compiler:
 
     # -- environment ---------------------------------------------------
 
-    def _resolve_sdk_dir(self, sdk_dir: str | Path | None) -> Path | None:
-        value = str(sdk_dir) if sdk_dir else os.environ.get("XPLANE_SDK_DIR", "")
-        if not value:
-            return None
-        path = Path(value)
-        return path.resolve() if path.exists() else path
-
     def _require_tools(self) -> None:
         if not self.cmake:
             raise ToolNotFoundError(
@@ -440,9 +433,8 @@ class Compiler:
             )
         if self.sdk_dir is None:
             raise SDKNotFoundError(
-                "No X-Plane SDK directory was given. Pass --sdk-dir <sdk root> or set "
-                "XPLANE_SDK_DIR. Download the SDK from "
-                "https://developer.x-plane.com/sdk/plugin-sdk-downloads/"
+                "No X-Plane SDK was found. Use Auto-Install SDK in Settings, "
+                "pass --sdk-dir <sdk root>, or set XPLANE_SDK_DIR."
             )
         if not self.sdk_dir.is_dir():
             raise SDKNotFoundError(f"X-Plane SDK directory does not exist: {self.sdk_dir}")

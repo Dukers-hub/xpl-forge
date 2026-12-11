@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,12 +12,15 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from xpl_forge.server import create_app  # noqa: E402
+from xpl_forge.config import read_config, update_config  # noqa: E402
+from xpl_forge.server import _make_llm, create_app, load_settings  # noqa: E402
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("XPL_FORGE_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     app = create_app()
     with TestClient(app) as test_client:
         yield test_client
@@ -158,11 +162,64 @@ def test_settings_roundtrip(client):
     assert body["settings"]["ghidra_dir"] == "/opt/ghidra"
     assert body["settings"]["llm_provider"] == "ollama"
     assert body["settings"]["llm_timeout"] == 240
-    assert "openai_api_key" not in body["settings"]
+    assert body["settings"]["openai_api_key"] == ""
 
     loaded = client.get("/api/settings").json()
     assert loaded["settings"]["llm_model"] == "qwen2.5-coder:7b"
     assert Path(loaded["config_path"]).is_file()
+
+
+def test_api_keys_persist_and_stay_masked(client, monkeypatch):
+    openai = "test-openai-token"
+    anthropic = "test-anthropic-token"
+    response = client.post("/api/settings", json={
+        "llm_provider": "openai",
+        "openai_api_key": openai,
+        "anthropic_api_key": anthropic,
+        "openai_base_url": "https://provider.example/v1",
+        "anthropic_base_url": "http://localhost:8080",
+    })
+    assert response.status_code == 200, response.text
+    for result in (response, client.get("/api/settings")):
+        assert result.headers["Cache-Control"] == "no-store"
+        assert openai not in result.text
+        assert anthropic not in result.text
+        body = result.json()
+        assert body["settings"]["openai_api_key"] == "sk-..."
+        assert body["settings"]["anthropic_api_key"] == "sk-..."
+        assert body["api_keys_present"] == {"openai": True, "anthropic": True}
+
+    assert read_config()["openai_api_key"] == openai
+    assert read_config()["anthropic_api_key"] == anthropic
+    assert os.environ["OPENAI_API_KEY"] == openai
+    assert os.environ["ANTHROPIC_API_KEY"] == anthropic
+    assert _make_llm(load_settings(), require=True).config.api_key == openai
+
+    response = client.post("/api/settings", json={"openai_api_key": "sk-...", "anthropic_api_key": ""})
+    assert response.status_code == 200, response.text
+    assert read_config()["openai_api_key"] == openai
+    assert read_config()["anthropic_api_key"] == anthropic
+
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    create_app()
+    assert os.environ["OPENAI_API_KEY"] == openai
+    assert os.environ["ANTHROPIC_API_KEY"] == anthropic
+
+
+@pytest.mark.parametrize("field", ["openai_base_url", "anthropic_base_url"])
+def test_base_url_rejects_misplaced_api_key(client, field):
+    misplaced = "test-token-in-url-field"
+    update_config({field: misplaced})
+    loaded = client.get("/api/settings")
+    assert loaded.json()["settings"][field] == ""
+    assert misplaced not in loaded.text
+
+    response = client.post("/api/settings", json={field: misplaced, "llm_model": "should not be saved"})
+    assert response.status_code == 400
+    assert "http://" in response.json()["detail"]
+    assert misplaced not in response.text
+    assert "llm_model" not in read_config()
 
 
 def test_retry_function_requires_llm(client, tmp_path):

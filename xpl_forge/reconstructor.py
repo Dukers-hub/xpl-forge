@@ -24,6 +24,7 @@ from .sdk_reference import (
     RETURN_TYPES,
     header_for,
     load_header_signatures,
+    resolve_sdk_dir,
     prototype_for,
     prompt_table,
     type_header,
@@ -348,14 +349,14 @@ class Reconstructor:
         self.callgraph = self._load_callgraph()
         self.mode = str(self.callgraph.get("mode", "ghidra"))
         self.decompiled_dir = self.project_dir / "decompiled"
-        self.sdk_dir = Path(sdk_dir) if sdk_dir else None
+        self.sdk_dir = resolve_sdk_dir(sdk_dir)
         self.include_all = include_all
         self.max_functions = max_functions
         self.progress = progress or (lambda _message: None)
         self.warnings: list[str] = []
         self.units: list[FunctionUnit] = []
         self.units_by_name: dict[str, FunctionUnit] = {}
-        self.sdk_prototypes: dict[str, str] = load_header_signatures(sdk_dir) if sdk_dir else {}
+        self.sdk_prototypes: dict[str, str] = load_header_signatures(self.sdk_dir) if self.sdk_dir else {}
         self.llm = llm if llm is not None else LLMClient()
         self.metadata = self._extract_plugin_metadata()
         self.existing_report: dict[str, Any] = {}

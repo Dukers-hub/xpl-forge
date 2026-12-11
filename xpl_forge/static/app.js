@@ -383,19 +383,24 @@
     $$("[data-stage]").forEach((button) => {
       button.addEventListener("click", () => startStage(button.dataset.stage));
     });
-    $("#save-settings").addEventListener("click", () => persistSettings(false));
+    $("#save-settings").addEventListener("click", () => {
+      persistSettings(false).catch((error) => toast(error.message, "error"));
+    });
     $("#clear-log").addEventListener("click", () => {
       $("#log-output").replaceChildren();
     });
     $("#refresh-report").addEventListener("click", () => loadBuildReport().catch((error) => toast(error.message, "error")));
+    $$("[data-install-tool]").forEach((button) => {
+      button.addEventListener("click", () => startToolInstall(button.dataset.installTool));
+    });
   }
 
   async function loadSettings() {
     const data = await api("/api/settings");
     state.settings = data.settings || {};
     const settings = state.settings;
-    $("#set-ghidra").value = settings.ghidra_dir || "";
-    $("#set-sdk").value = settings.sdk_dir || "";
+    renderToolSettings("ghidra", settings);
+    renderToolSettings("sdk", settings);
     $("#set-provider").value = settings.llm_provider || "none";
     $("#set-model").value = settings.llm_model || "";
     $("#set-openai-url").value = settings.openai_base_url || "";
@@ -407,19 +412,63 @@
     renderKeys(data.api_keys_present || {});
   }
 
+  function toolFieldValue(tool, settings) {
+    return settings?.[`detected_${tool}_dir`] || settings?.[`${tool}_dir`] || "";
+  }
+
+  function renderToolSettings(tool, settings) {
+    $(`#set-${tool}`).value = toolFieldValue(tool, settings);
+    const labels = {
+      "installed": "Installed by xpl-forge",
+      "auto-detected": "Auto-detected",
+      "configured": "Configured",
+      "missing": "Missing",
+    };
+    const source = settings[`${tool}_source`];
+    const badge = $(`#${tool}-status`);
+    badge.textContent = labels[source] || "";
+    badge.hidden = !badge.textContent;
+    badge.classList.toggle("ok", source !== "missing");
+    if (tool === "ghidra") {
+      $("#java-warning").hidden = settings.java_21_available !== false;
+    }
+  }
+
+  async function startToolInstall(tool) {
+    const url = $(`#${tool}-install-url`).value.trim();
+    setStageBusy(true);
+    updateJobState("running", "");
+    try {
+      await api(`/api/${tool}/install`, { method: "POST", body: url ? { url } : {} });
+    } catch (error) {
+      setStageBusy(false);
+      updateJobState("failed", error.message);
+      toast(error.message, "error");
+    }
+  }
+
   function renderKeys(keys) {
     const parts = [];
-    parts.push(`OpenAI key: ${keys.openai ? "set" : "missing"}`);
-    parts.push(`Anthropic key: ${keys.anthropic ? "set" : "missing"}`);
+    parts.push(`OpenAI key: ${keys.openai ? "present" : "missing"}`);
+    parts.push(`Anthropic key: ${keys.anthropic ? "present" : "missing"}`);
     $("#keys-status").textContent = parts.join(" · ");
+    $("#set-openai-key").placeholder = keys.openai ? "sk-..." : "";
+    $("#set-anthropic-key").placeholder = keys.anthropic ? "sk-..." : "";
+  }
+
+  function changedToolDir(tool) {
+    const value = $(`#set-${tool}`).value.trim();
+    return value === toolFieldValue(tool, state.settings) ? undefined : value;
   }
 
   function collectSettings() {
     return {
-      ghidra_dir: $("#set-ghidra").value.trim(),
-      sdk_dir: $("#set-sdk").value.trim(),
+      ghidra_dir: changedToolDir("ghidra"),
+      sdk_dir: changedToolDir("sdk"),
       llm_provider: $("#set-provider").value,
       llm_model: $("#set-model").value.trim(),
+      openai_api_key: $("#set-openai-key").value.trim() || undefined,
+      anthropic_api_key: $("#set-anthropic-key").value.trim() || undefined,
       openai_base_url: $("#set-openai-url").value.trim(),
       anthropic_base_url: $("#set-anthropic-url").value.trim(),
       ollama_url: $("#set-ollama-url").value.trim(),
@@ -429,8 +478,15 @@
   }
 
   async function persistSettings(silent) {
-    const data = await api("/api/settings", { method: "POST", body: collectSettings() });
+    const patch = collectSettings();
+    const data = await api("/api/settings", { method: "POST", body: patch });
+    for (const provider of ["openai", "anthropic"]) {
+      const field = $(`#set-${provider}-key`);
+      if (field.value.trim() === patch[`${provider}_api_key`]) field.value = "";
+    }
     state.settings = data.settings || state.settings;
+    renderToolSettings("ghidra", state.settings);
+    renderToolSettings("sdk", state.settings);
     $("#settings-note").textContent = data.config_path ? `Saved in ${data.config_path}` : "Settings saved.";
     renderKeys(data.api_keys_present || {});
     if (!silent) toast("Settings saved.");
@@ -443,7 +499,7 @@
         plugin_path: stage === "decode" || stage === "run-all" ? pluginPathForApi() : undefined,
         project_dir: state.projectDir.trim() || undefined,
         ghidra_dir: $("#set-ghidra").value.trim() || undefined,
-        sdk_dir: $("#set-sdk").value.trim() || undefined,
+        sdk_dir: changedToolDir("sdk") || undefined,
         auto_fix_retries: 3,
       };
       if (stage === "reconstruct" || stage === "build") {
@@ -462,7 +518,7 @@
   }
 
   function setStageBusy(busy) {
-    $$("[data-stage]").forEach((button) => {
+    $$("[data-stage], [data-install-tool]").forEach((button) => {
       button.disabled = busy;
     });
   }
@@ -512,6 +568,15 @@
       setStageBusy(false);
       updateJobState(status, (job && job.error) || "");
       if (status === "success") {
+        if (job?.stage === "ghidra-install" || job?.stage === "sdk-install") {
+          const tool = job.stage === "ghidra-install" ? "ghidra" : "sdk";
+          api("/api/settings").then((data) => {
+            state.settings = data.settings;
+            renderToolSettings(tool, state.settings);
+            toast(tool === "ghidra" ? "Ghidra installed." : "X-Plane SDK installed.");
+          }).catch((error) => toast(error.message, "error"));
+          return;
+        }
         toast("Stage finished.");
         loadBuildReport().catch(() => {});
       } else {

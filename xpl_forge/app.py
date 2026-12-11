@@ -38,10 +38,8 @@ class DesktopApi:
         result = self._window.create_file_dialog(
             self._webview.OPEN_DIALOG,
             allow_multiple=False,
-            file_types=(
-                "X-Plane plugins (*.xpl)",
-                "All files (*.*)",
-            ),
+            # pywebview accepts word characters and spaces in filter labels.
+            file_types=("X Plane plugins (*.xpl)", "All files (*.*)"),
         )
         if not result:
             return None

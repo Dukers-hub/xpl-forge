@@ -337,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     build = subparsers.add_parser("build", help="Scaffold CMake, build and verify the plugin")
     build.add_argument("project_dir", help="Project directory")
-    build.add_argument("--sdk-dir", help="X-Plane SDK root (default: XPLANE_SDK_DIR)")
+    build.add_argument("--sdk-dir", help="X-Plane SDK root (default: discover a local SDK)")
     build.add_argument("--auto-fix-retries", type=int, default=3, help="LLM repair attempts (default 3)")
     build.add_argument("--build-dir", help="Build output directory (default: <project>/build)")
     build.add_argument("--generator", help="CMake generator, e.g. 'Ninja'")

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import InvalidBinaryError, ToolNotFoundError
+from .ghidra_setup import find_ghidra
 from .inspector import describe_binary
 from .sdk_reference import REQUIRED_ENTRY_POINTS
 from .util import (
@@ -27,15 +28,15 @@ from .util import (
     sha256_file,
     truncate,
     utc_now_iso,
-    which_first,
     write_json,
     write_text,
 )
 
 GHIDRA_SCRIPT_NAME = "ExtractPlugin.py"
 GHIDRA_SCRIPT_DIR = package_resource("ghidra")
+_WINDOWS = os.name == "nt"
+_GHIDRA_BATCH_PATH_CHARS = frozenset("()&^")
 
-_GHIDRA_LAUNCHER = "analyzeHeadless.bat" if os.name == "nt" else "analyzeHeadless"
 
 _CODE_SECTION_NAMES = {".text", "__text", ".init", ".fini", ".plt", "__stubs", "__init"}
 
@@ -61,34 +62,15 @@ class DecodeResult:
 # ---------------------------------------------------------------------------
 
 def find_analyze_headless(ghidra_dir: str | Path | None = None) -> str | None:
-    """Locate ``analyzeHeadless``.
-
-    Search order: the explicit ``ghidra_dir`` (install root or its ``support``
-    folder), the ``GHIDRA_HOME`` / ``GHIDRA_INSTALL_DIR`` / ``GHIDRA_DIR``
-    environment variables, and finally ``PATH``.
-    """
-
-    roots: list[Path] = []
-    if ghidra_dir:
-        roots.append(Path(ghidra_dir))
-    for variable in ("GHIDRA_HOME", "GHIDRA_INSTALL_DIR", "GHIDRA_DIR"):
-        value = os.environ.get(variable)
-        if value:
-            roots.append(Path(value))
-
-    for root in roots:
-        for directory in (root / "support", root):
-            candidate = directory / _GHIDRA_LAUNCHER
-            if candidate.is_file():
-                return str(candidate)
-
-    return which_first([_GHIDRA_LAUNCHER])
+    """Locate the configured, managed, or system ``analyzeHeadless`` launcher."""
+    location = find_ghidra(ghidra_dir)
+    return str(location.launcher) if location else None
 
 
 def _ghidra_command(executable: str) -> list[str]:
     """Use Bash when a Unix launcher does not have its executable bit set."""
 
-    if os.name != "nt" and not os.access(executable, os.X_OK):
+    if not _WINDOWS and not os.access(executable, os.X_OK):
         return ["bash", executable]
     return [executable]
 
@@ -153,7 +135,7 @@ def decode_plugin(
                 log_tail = truncate(read_text(log_file), 3000)
     else:
         warnings.append(
-            "Ghidra was not found. Set --ghidra-dir or GHIDRA_HOME to enable C pseudocode."
+            "Ghidra was not found. Use Auto-Install Ghidra in Settings or set --ghidra-dir."
         )
 
     if not allow_fallback:
@@ -217,6 +199,33 @@ def _write_index(result: DecodeResult, source: Path, info: dict[str, Any]) -> No
 # Ghidra backend
 # ---------------------------------------------------------------------------
 
+def _unsafe_ghidra_path(path: str | Path) -> bool:
+    return any(character in _GHIDRA_BATCH_PATH_CHARS for character in str(path))
+
+
+def _windows_ghidra_workspace() -> Path:
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if _unsafe_ghidra_path(temp_root):
+        temp_root = (Path.home() / ".xpl-forge" / "tmp").resolve()
+        if _unsafe_ghidra_path(temp_root):
+            raise ToolNotFoundError(
+                "Ghidra needs a Windows temporary directory without parentheses, ampersands, "
+                "or carets. Set TEMP to a directory with a clean path."
+            )
+        ensure_dir(temp_root)
+    return Path(tempfile.mkdtemp(prefix="xpl_forge_ghidra_", dir=temp_root))
+
+
+def _copy_ghidra_outputs(staged: Path, output_dir: Path) -> None:
+    pseudocode = staged / "pseudocode"
+    if pseudocode.is_dir():
+        shutil.copytree(pseudocode, output_dir / pseudocode.name, dirs_exist_ok=True)
+    symbols = staged / "symbols.json"
+    if symbols.is_file():
+        shutil.copyfile(symbols, output_dir / symbols.name)
+    shutil.copyfile(staged / "callgraph.json", output_dir / "callgraph.json")
+
+
 def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float) -> Path:
     """Run analyzeHeadless and return the log path."""
 
@@ -226,47 +235,65 @@ def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float)
             f"Ghidra post-script missing: {script}. Reinstall xpl-forge (package data must include xpl_forge/ghidra)."
         )
 
-    project_parent = Path(tempfile.mkdtemp(prefix=".ghidra_", dir=str(output_dir)))
-    log_path = output_dir / "ghidra.log"
-    project_name = "xplforge_tmp"
-    command = _ghidra_command(executable) + [
-        str(project_parent),
-        project_name,
-        "-import",
-        str(source.resolve()),
-        "-scriptPath",
-        str(GHIDRA_SCRIPT_DIR),
-        "-postScript",
-        GHIDRA_SCRIPT_NAME,
-        str(output_dir.resolve()),
-        "-deleteProject",
-        "-analysisTimeoutPerFile",
-        str(int(min(max(timeout, 60), 3600))),
-    ]
-
-    try:
-        result = run_command(command, timeout=timeout)
-    finally:
-        shutil.rmtree(project_parent, ignore_errors=True)
-
-    log_text = (
-        "command: " + " ".join(command) + "\n\n"
-        "exit code: " + str(result.returncode) + "\n\n"
-        "--- stdout ---\n" + result.stdout + "\n--- stderr ---\n" + result.stderr
+    workspace = (
+        _windows_ghidra_workspace() if _WINDOWS
+        else Path(tempfile.mkdtemp(prefix=".ghidra_", dir=output_dir))
     )
-    write_text(log_path, log_text)
+    log_path = output_dir / "ghidra.log"
+    try:
+        project_parent = workspace
+        import_path = source.resolve()
+        script_dir = GHIDRA_SCRIPT_DIR
+        ghidra_output = output_dir.resolve()
+        if _WINDOWS:
+            # Ghidra's batch files reparse the arguments after the initial CMD invocation.
+            project_parent = ensure_dir(workspace / "project")
+            script_dir = ensure_dir(workspace / "scripts")
+            ghidra_output = ensure_dir(workspace / "decompiled")
+            shutil.copyfile(script, script_dir / script.name)
+            if _unsafe_ghidra_path(import_path):
+                filename = "plugin.xpl" if _unsafe_ghidra_path(import_path.name) else import_path.name
+                staged_import = workspace / filename
+                shutil.copyfile(import_path, staged_import)
+                import_path = staged_import
 
-    if result.returncode != 0:
-        raise ToolNotFoundError(
-            f"Ghidra failed with exit code {result.returncode}. See {log_path}.\n"
-            + truncate(result.output, 1500)
+        command = _ghidra_command(executable) + [
+            str(project_parent),
+            "xplforge_tmp",
+            "-import",
+            str(import_path),
+            "-scriptPath",
+            str(script_dir),
+            "-postScript",
+            GHIDRA_SCRIPT_NAME,
+            str(ghidra_output),
+            "-deleteProject",
+            "-analysisTimeoutPerFile",
+            str(int(min(max(timeout, 60), 3600))),
+        ]
+        result = run_command(command, cwd=workspace if _WINDOWS else None, timeout=timeout)
+        log_text = (
+            "command: " + " ".join(command) + "\n\n"
+            "exit code: " + str(result.returncode) + "\n\n"
+            "--- stdout ---\n" + result.stdout + "\n--- stderr ---\n" + result.stderr
         )
+        write_text(log_path, log_text)
 
-    if not (output_dir / "callgraph.json").is_file():
-        raise ToolNotFoundError(
-            "Ghidra did not write callgraph.json. Check that the post-script ran and that "
-            "the binary is a supported format. See " + str(log_path)
-        )
+        if result.returncode != 0:
+            raise ToolNotFoundError(
+                f"Ghidra failed with exit code {result.returncode}. See {log_path}.\n"
+                + truncate(result.output, 1500)
+            )
+
+        if not (ghidra_output / "callgraph.json").is_file():
+            raise ToolNotFoundError(
+                "Ghidra did not write callgraph.json. Check that the post-script ran and that "
+                "the binary is a supported format. See " + str(log_path)
+            )
+        if _WINDOWS:
+            _copy_ghidra_outputs(ghidra_output, output_dir)
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
     return log_path
 
 

@@ -21,16 +21,19 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from . import TOOL_NAME, __version__
 from .compiler import build_project
+from .config import config_path, read_config, update_config
 from .decoder import decode_plugin
 from .errors import LLMError, XplForgeError
+from .ghidra_setup import detect_java, find_ghidra, install_ghidra_from_url
 from .inspector import inspect_plugin, quick_export_check
 from .llm_client import (
     DEFAULT_BASE_URLS,
@@ -42,26 +45,31 @@ from .llm_client import (
 )
 from .patcher import list_strings, replace_string
 from .reconstructor import Reconstructor
-from .util import ensure_dir, package_resource, read_json, read_text, write_json
+from .sdk_reference import find_sdk
+from .sdk_setup import install_sdk_from_url
+from .util import ensure_dir, package_resource, read_json, read_text
 
 STATIC_DIR = package_resource("static")
-CONFIG_ENV = "XPL_FORGE_CONFIG_DIR"
-SETTINGS_FILENAME = "config.json"
 STAGES = ("decode", "reconstruct", "build", "run-all")
+GHIDRA_INSTALL_STAGE = "ghidra-install"
+SDK_INSTALL_STAGE = "sdk-install"
+INSTALL_STAGES = (GHIDRA_INSTALL_STAGE, SDK_INSTALL_STAGE)
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_API_KEY_ENV = {
+    "openai_api_key": "OPENAI_API_KEY",
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+}
+_BASE_URL_LABELS = {
+    "openai_base_url": "OpenAI base URL",
+    "anthropic_base_url": "Anthropic base URL",
+}
+_KEY_MASK = "sk-..."
+_settings_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
 # Persistent settings
 # ---------------------------------------------------------------------------
-
-def config_path() -> Path:
-    """Return the user config path, honouring the test override."""
-
-    override = os.environ.get(CONFIG_ENV, "").strip()
-    root = Path(override).expanduser() if override else Path.home() / ".xpl-forge"
-    return root / SETTINGS_FILENAME
-
 
 def _default_settings() -> dict[str, Any]:
     provider = os.environ.get("XPL_FORGE_LLM_PROVIDER", "").strip().lower()
@@ -99,20 +107,40 @@ def _coerce_timeout(value: Any, default: float) -> float:
     return number if number > 0 else default
 
 
+def _valid_base_url(value: str) -> bool:
+    if not value:
+        return True
+    try:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and not any(character.isspace() or ord(character) < 32 for character in value)
+        )
+    except ValueError:
+        return False
+
+
+def _valid_api_key(value: str) -> bool:
+    return not any(character.isspace() or ord(character) < 32 for character in value)
+
+
+def _inject_api_keys(settings: dict[str, Any]) -> None:
+    for name, variable in _API_KEY_ENV.items():
+        key = settings[name]
+        if key:
+            os.environ[variable] = key
+
+
 def load_settings() -> dict[str, Any]:
     """Load settings, merging the config file over environment defaults."""
 
     settings = _default_settings()
-    path = config_path()
-    if path.is_file():
-        try:
-            data = read_json(path)
-        except (OSError, ValueError):
-            data = {}
-        if isinstance(data, dict):
-            for key in settings:
-                if key in data and data[key] is not None:
-                    settings[key] = data[key]
+    data = read_config()
+    for key in settings:
+        if key in data and data[key] is not None:
+            settings[key] = data[key]
 
     provider = str(settings.get("llm_provider") or "none").lower()
     settings["llm_provider"] = provider if provider in PROVIDERS else "none"
@@ -127,21 +155,40 @@ def load_settings() -> dict[str, Any]:
         "ollama_url",
     ):
         settings[key] = str(settings.get(key) or "")
+    for key in _BASE_URL_LABELS:
+        url = settings[key].strip()
+        settings[key] = url if _valid_base_url(url) else ""
+    for name, variable in _API_KEY_ENV.items():
+        stored = data.get(name)
+        key = stored.strip() if isinstance(stored, str) else ""
+        environment = os.environ.get(variable, "").strip()
+        if not key or key == _KEY_MASK or not _valid_api_key(key):
+            key = environment
+        settings[name] = key if key != _KEY_MASK and _valid_api_key(key) else ""
     return settings
 
 
 def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
-    """Merge a settings patch and write it atomically. API keys are never stored."""
+    """Validate and persist settings before making saved credentials active."""
 
-    settings = load_settings()
+    values: dict[str, Any] = {}
+    allowed = _default_settings()
     for key, value in patch.items():
-        if key not in settings:
+        if key in _API_KEY_ENV:
+            secret = value.get_secret_value() if isinstance(value, SecretStr) else str(value or "")
+            secret = secret.strip()
+            if secret and secret != _KEY_MASK:
+                if not _valid_api_key(secret):
+                    raise HTTPException(400, "API keys must be a single token.")
+                values[key] = secret
+            continue
+        if key not in allowed:
             continue
         if key == "llm_provider":
             provider = str(value or "none").lower()
             if provider not in PROVIDERS:
                 raise HTTPException(400, f"Unknown LLM provider: {provider}")
-            settings[key] = provider
+            values[key] = provider
         elif key in {"llm_timeout", "ollama_timeout"}:
             try:
                 number = float(value)
@@ -149,18 +196,44 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
                 raise HTTPException(400, f"{key} must be a number.") from exc
             if number <= 0:
                 raise HTTPException(400, f"{key} must be greater than zero.")
-            settings[key] = number
+            values[key] = number
+        elif key in _BASE_URL_LABELS:
+            url = str(value or "").strip()
+            if not _valid_base_url(url):
+                raise HTTPException(400, f"{_BASE_URL_LABELS[key]} must start with http:// or https:// and include a host.")
+            values[key] = url
         else:
-            settings[key] = str(value or "")
+            values[key] = str(value or "")
 
-    path = config_path()
-    ensure_dir(path.parent)
-    write_json(path, settings)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    with _settings_lock:
+        update_config(values)
+        settings = load_settings()
+        _inject_api_keys(settings)
     return settings
+
+
+def _settings_response(settings: dict[str, Any]) -> dict[str, Any]:
+    ghidra = find_ghidra(settings["ghidra_dir"])
+    sdk = find_sdk(settings["sdk_dir"])
+    java_available, java_21_available = detect_java()
+    masked_keys = {name: _KEY_MASK if settings[name] else "" for name in _API_KEY_ENV}
+    return {
+        "settings": {
+            **settings,
+            **masked_keys,
+            "detected_ghidra_dir": str(ghidra.root) if ghidra else "",
+            "ghidra_source": ghidra.source if ghidra else "missing",
+            "detected_sdk_dir": str(sdk.root) if sdk else "",
+            "sdk_source": sdk.source if sdk else "missing",
+            "java_available": java_available,
+            "java_21_available": java_21_available,
+        },
+        "config_path": str(config_path()),
+        "api_keys_present": {
+            "openai": bool(masked_keys["openai_api_key"]),
+            "anthropic": bool(masked_keys["anthropic_api_key"]),
+        },
+    }
 
 
 def _make_llm(settings: dict[str, Any], require: bool) -> LLMClient:
@@ -190,14 +263,12 @@ def _make_llm(settings: dict[str, Any], require: bool) -> LLMClient:
         settings.get("ollama_timeout" if provider == "ollama" else "llm_timeout"),
         DEFAULT_TIMEOUTS.get(provider, 180.0),
     )
-    api_key = os.environ.get(
-        "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY", ""
-    ).strip()
+    key_name = f"{provider}_api_key"
+    api_key = settings.get(key_name, "")
     if provider in {"openai", "anthropic"} and not api_key:
         message = (
-            f"Provider {provider!r} needs an API key. Set "
-            f"{'ANTHROPIC_API_KEY' if provider == 'anthropic' else 'OPENAI_API_KEY'} "
-            "in the environment, or choose offline heuristics."
+            f"Provider {provider!r} needs an API key. Enter it in Settings or set "
+            f"{_API_KEY_ENV[key_name]} in the environment."
         )
         if require:
             raise HTTPException(400, message)
@@ -300,12 +371,17 @@ def _log(state: AppState, message: str, stream: str = "stdout") -> None:
 
 
 def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None:
+    if stage in INSTALL_STAGES:
+        install = install_ghidra_from_url if stage == GHIDRA_INSTALL_STAGE else install_sdk_from_url
+        install(payload.get("url"), progress_cb=lambda message: _log(state, message))
+        return
+
     settings = load_settings()
     plugin_text = str(payload.get("plugin_path") or state.last_plugin or "").strip()
     project_text = str(payload.get("project_dir") or state.last_project or "").strip()
     plugin = Path(plugin_text).expanduser() if plugin_text else None
     project = Path(project_text).expanduser() if project_text else None
-    sdk_dir = str(payload.get("sdk_dir") or settings["sdk_dir"] or "").strip() or None
+    sdk_dir = str(payload.get("sdk_dir") or "").strip() or None
     ghidra_dir = str(payload.get("ghidra_dir") or settings["ghidra_dir"] or "").strip() or None
     progress = lambda message: _log(state, message)
 
@@ -431,22 +507,24 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
 
 def _run_job(state: AppState, job: JobState, payload: dict[str, Any]) -> None:
     state.broker.publish({"type": "job", "status": "started", "job": job.to_dict()})
+    status, error = "success", ""
     try:
-        with redirect_stdout(_JobWriter(state.broker, "stdout")), redirect_stderr(
-            _JobWriter(state.broker, "stderr")
-        ):
+        if job.stage in INSTALL_STAGES:
             _execute_stage(state, job.stage, payload)
-        with state.lock:
-            job.status = "success"
+        else:
+            with redirect_stdout(_JobWriter(state.broker, "stdout")), redirect_stderr(
+                _JobWriter(state.broker, "stderr")
+            ):
+                _execute_stage(state, job.stage, payload)
     except Exception as exc:  # noqa: BLE001 - the message is shown in the UI
-        with state.lock:
-            job.status = "failed"
-            job.error = str(exc)
-        state.broker.publish({"type": "error", "message": str(exc)})
+        status, error = "failed", str(exc)
+        state.broker.publish({"type": "error", "message": error})
     finally:
         with state.lock:
+            job.status = status
+            job.error = error
             job.finished_at = time.time()
-        state.broker.publish({"type": "job", "status": job.status, "job": job.to_dict()})
+            state.broker.publish({"type": "job", "status": status, "job": job.to_dict()})
 
 
 def _start_job(state: AppState, stage: str, payload: dict[str, Any]) -> JobState:
@@ -459,7 +537,7 @@ def _start_job(state: AppState, stage: str, payload: dict[str, Any]) -> JobState
 
     with state.lock:
         if state.job is not None and state.job.status == "running":
-            raise HTTPException(409, "A pipeline job is already running.")
+            raise HTTPException(409, "A pipeline job or tool installation is already running.")
         job = JobState(
             id=uuid.uuid4().hex[:12],
             stage=stage,
@@ -526,11 +604,17 @@ class SettingsPatch(BaseModel):
     sdk_dir: str | None = None
     llm_provider: str | None = None
     llm_model: str | None = None
+    openai_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
     openai_base_url: str | None = None
     anthropic_base_url: str | None = None
     ollama_url: str | None = None
     llm_timeout: float | None = None
     ollama_timeout: float | None = None
+
+
+class ToolInstallRequest(BaseModel):
+    url: str | None = None
 
 
 def _dump(model: BaseModel) -> dict[str, Any]:
@@ -563,6 +647,8 @@ def _safe_json(path: Path) -> dict[str, Any] | None:
 def create_app() -> FastAPI:
     """Create the FastAPI application used by the desktop window and tests."""
 
+    with _settings_lock:
+        _inject_api_keys(load_settings())
     app = FastAPI(title=f"{TOOL_NAME} desktop", version=__version__)
     state = AppState()
     app.state.forge = state
@@ -642,6 +728,23 @@ def create_app() -> FastAPI:
             job = state.job
         return {"job": job.to_dict() if job else None}
 
+    def start_tool_install(
+        request: Request, payload: ToolInstallRequest | None, stage: str,
+    ) -> dict[str, Any]:
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(403, "Open xpl-forge to install a tool.")
+        job = _start_job(state, stage, _dump(payload) if payload else {})
+        return {"job": job.to_dict()}
+
+    @app.post("/api/ghidra/install", status_code=202)
+    def api_install_ghidra(request: Request, payload: ToolInstallRequest | None = None) -> dict[str, Any]:
+        return start_tool_install(request, payload, GHIDRA_INSTALL_STAGE)
+
+    @app.post("/api/sdk/install", status_code=202)
+    def api_install_sdk(request: Request, payload: ToolInstallRequest | None = None) -> dict[str, Any]:
+        return start_tool_install(request, payload, SDK_INSTALL_STAGE)
+
     @app.get("/api/logs/stream")
     async def api_logs(request: Request, cursor: int = 0) -> StreamingResponse:
         header = request.headers.get("last-event-id", "")
@@ -717,7 +820,6 @@ def create_app() -> FastAPI:
         try:
             reconstructor = Reconstructor(
                 project,
-                sdk_dir=settings["sdk_dir"] or None,
                 llm=llm,
             )
             feedback = (
@@ -813,27 +915,16 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/settings")
-    def api_get_settings() -> dict[str, Any]:
-        settings = load_settings()
-        return {
-            "settings": settings,
-            "config_path": str(config_path()),
-            "api_keys_present": {
-                "openai": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
-                "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            },
-        }
+    def api_get_settings(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return _settings_response(load_settings())
 
     @app.post("/api/settings")
-    def api_save_settings(payload: SettingsPatch) -> dict[str, Any]:
-        settings = save_settings(_dump(payload))
-        return {
-            "settings": settings,
-            "config_path": str(config_path()),
-            "api_keys_present": {
-                "openai": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
-                "anthropic": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            },
-        }
+    def api_save_settings(request: Request, response: Response, payload: SettingsPatch) -> dict[str, Any]:
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(403, "Open xpl-forge to save settings.")
+        response.headers["Cache-Control"] = "no-store"
+        return _settings_response(save_settings(_dump(payload)))
 
     return app

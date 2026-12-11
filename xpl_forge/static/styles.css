@@ -195,6 +195,9 @@ main { flex: 1; overflow: hidden; position: relative; }
 .badge.ok { border-color: #24684f; color: #c9ffe9; }
 .badge.ok::before { background: var(--accent); }
 .badge.missing::before { background: var(--red); }
+.badge.warning { color: var(--amber); text-decoration: none; }
+.badge.warning::before { background: var(--amber); }
+.badge[hidden] { display: none; }
 
 .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 8px; }
 .table-wrap.tall { max-height: 52vh; }
@@ -211,6 +214,13 @@ td.mono, .mono { font-family: var(--mono); font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px 14px; margin-bottom: 12px; }
 .form-grid label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
 .form-grid input, .form-grid select { width: 100%; }
+.tool-install-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px 14px;
+}
+.tool-install-actions { grid-column: 1 / -1; flex-wrap: wrap; }
 
 .terminal-panel { padding-bottom: 12px; }
 .terminal {

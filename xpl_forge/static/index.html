@@ -110,8 +110,30 @@
           <span class="muted small" id="settings-note">Loading...</span>
         </div>
         <div class="form-grid">
-          <label>Ghidra directory<input id="set-ghidra" type="text" placeholder="C:\ghidra_11.3_PUBLIC"></label>
-          <label>X-Plane SDK directory<input id="set-sdk" type="text" placeholder="C:\X-Plane-SDK"></label>
+          <div class="tool-install-fields">
+            <label>Ghidra directory<input id="set-ghidra" type="text" placeholder="Automatically detected"></label>
+            <label>Release or ZIP URL (optional)
+              <input id="ghidra-install-url" type="url" placeholder="Latest public release">
+            </label>
+            <div class="button-row tool-install-actions">
+              <button class="btn" id="install-ghidra" data-install-tool="ghidra" type="button">Auto-Install Ghidra</button>
+              <span class="badge" id="ghidra-status" role="status" hidden></span>
+              <span id="java-warning" hidden>
+                <a class="badge warning" href="https://adoptium.net/temurin/releases/?version=21"
+                   target="_blank" rel="noopener noreferrer">Java 21+ not detected · Get Temurin JDK 21</a>
+              </span>
+            </div>
+          </div>
+          <div class="tool-install-fields">
+            <label>X-Plane SDK directory<input id="set-sdk" type="text" placeholder="Automatically detected"></label>
+            <label>SDK ZIP URL (optional)
+              <input id="sdk-install-url" type="url" placeholder="Latest X-Plane SDK">
+            </label>
+            <div class="button-row tool-install-actions">
+              <button class="btn" id="install-sdk" data-install-tool="sdk" type="button">Auto-Install SDK</button>
+              <span class="badge" id="sdk-status" role="status" hidden></span>
+            </div>
+          </div>
           <label>LLM provider
             <select id="set-provider">
               <option value="none">none (offline heuristics)</option>
@@ -121,8 +143,10 @@
             </select>
           </label>
           <label>Model<input id="set-model" type="text" placeholder="Provider default"></label>
-          <label>OpenAI base URL<input id="set-openai-url" type="text" placeholder="https://api.openai.com/v1"></label>
-          <label>Anthropic base URL<input id="set-anthropic-url" type="text" placeholder="https://api.anthropic.com"></label>
+          <label>OpenAI API key<input id="set-openai-key" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <label>OpenAI base URL<input id="set-openai-url" type="url" placeholder="https://api.openai.com/v1"></label>
+          <label>Anthropic API key<input id="set-anthropic-key" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <label>Anthropic base URL<input id="set-anthropic-url" type="url" placeholder="https://api.anthropic.com"></label>
           <label>Ollama URL<input id="set-ollama-url" type="text" placeholder="http://127.0.0.1:11434"></label>
           <label>LLM timeout (s)<input id="set-llm-timeout" type="number" min="1" step="1" value="180"></label>
           <label>Ollama timeout (s)<input id="set-ollama-timeout" type="number" min="1" step="1" value="600"></label>

@@ -9,11 +9,13 @@ and those prototypes take priority.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
+from .config import config_path, read_config
 from .util import read_text
 
 # ---------------------------------------------------------------------------
@@ -618,6 +620,73 @@ def entry_point_prompt() -> str:
 # SDK discovery
 # ---------------------------------------------------------------------------
 
+SDK_PLUGIN_HEADER = Path("CHeaders/XPLM/XPLMPlugin.h")
+
+
+@dataclass(frozen=True)
+class SDKLocation:
+    root: Path
+    source: str
+
+
+def iter_sdk_roots(directory: Path) -> Iterator[Path]:
+    """Find SDK roots beneath a managed directory or freshly unpacked ZIP."""
+    for current, subdirectories, _files in os.walk(directory):
+        root = Path(current)
+        if (root / SDK_PLUGIN_HEADER).is_file():
+            yield root
+        subdirectories[:] = sorted(
+            (name for name in subdirectories if not name.startswith(".")), reverse=True
+        )
+
+
+def _configured_sdk_root(value: str | Path) -> Path | None:
+    root = Path(value).expanduser()
+    for directory in (root, root / "SDK"):
+        if (directory / SDK_PLUGIN_HEADER).is_file():
+            return directory.resolve()
+    if any((directory / "XPLMPlugin.h").is_file() for directory in find_sdk_include_dirs(root)):
+        return root.resolve()
+    return None
+
+
+def _common_sdk_paths() -> list[Path]:
+    windows_paths = [Path("C:/X-Plane-SDK"), Path("C:/X-Plane SDK")] if os.name == "nt" else []
+    return [*windows_paths, Path.home() / "X-Plane-SDK", Path("/opt/X-Plane-SDK")]
+
+
+def find_sdk(sdk_dir: str | Path | None = None) -> SDKLocation | None:
+    """Locate the configured SDK, then a managed SDK, then a local SDK."""
+    managed = (config_path().parent / "sdk").resolve()
+    configured = sdk_dir or read_config().get("sdk_dir")
+    if configured:
+        root = _configured_sdk_root(str(configured))
+        if root:
+            source = "installed" if root.is_relative_to(managed) else "configured"
+            return SDKLocation(root, source)
+
+    root = next(iter_sdk_roots(managed), None)
+    if root:
+        return SDKLocation(root.resolve(), "installed")
+
+    for directory in _common_sdk_paths():
+        root = _configured_sdk_root(directory)
+        if root:
+            return SDKLocation(root, "auto-detected")
+    environment = os.environ.get("XPLANE_SDK_DIR", "").strip()
+    root = _configured_sdk_root(environment) if environment else None
+    return SDKLocation(root, "configured") if root else None
+
+
+def resolve_sdk_dir(sdk_dir: str | Path | None) -> Path | None:
+    """Preserve explicit paths and discover a default when no path is given."""
+    if sdk_dir:
+        root = Path(sdk_dir).expanduser()
+        return root.resolve() if root.exists() else root
+    location = find_sdk()
+    return location.root if location else None
+
+
 def find_sdk_include_dirs(sdk_dir: str | Path | None) -> list[Path]:
     """Return existing XPLM/XPWidgets include directories under ``sdk_dir``.
 
@@ -627,9 +696,9 @@ def find_sdk_include_dirs(sdk_dir: str | Path | None) -> list[Path]:
         <sdk>/include/XPLM
     """
 
-    if not sdk_dir:
+    root = resolve_sdk_dir(sdk_dir)
+    if root is None:
         return []
-    root = Path(sdk_dir)
     candidates = [
         root / "CHeaders" / "XPLM",
         root / "CHeaders" / "Widgets",

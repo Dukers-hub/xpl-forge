@@ -148,9 +148,36 @@ The UI has four views:
 - **Binary Patcher** searches strings and DataRefs, shows offsets and maximum byte
   lengths, counts bytes as you type, and exports a validated `*.patched.xpl`.
 
-Settings are stored in `~/.xpl-forge/config.json`. API keys are read from the
-environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and are never written to that
-file. On Linux, the file is written with mode `0600`.
+Desktop settings, including API keys entered in the app, are stored in
+`~/.xpl-forge/config.json`. The app loads saved keys into its process
+environment and masks them in Settings. Keys set through `OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY` also work. Keep the config file private. On Linux, it is
+written with mode `0600`.
+
+### Ghidra setup
+
+Open **Pipeline & Settings** and select **Auto-Install Ghidra**. The app
+downloads the latest public GitHub release by default. To choose a different
+release, paste its GitHub release page or a direct HTTPS ZIP URL in the
+optional field. **Live output** shows download and extraction progress. The app
+installs under `~/.xpl-forge/ghidra/` and saves the path for future runs.
+
+Existing installs are discovered through `GHIDRA_HOME`, `PATH`, and
+`C:/ghidra*` on Windows. Configure **Ghidra directory** to use a specific
+local installation. The latest Ghidra releases require JDK 21 or newer. If the
+Java warning appears, use its Temurin link to get JDK 21, then restart
+xpl-forge so it can pick up the updated `JAVA_HOME` or `PATH`.
+
+### X-Plane SDK setup
+
+In **Pipeline & Settings**, select **Auto-Install SDK** to download the latest
+official X-Plane SDK, or paste a direct HTTPS ZIP link in **SDK ZIP URL**.
+**Live output** shows progress. The app installs the SDK under
+`~/.xpl-forge/sdk/` and fills in **X-Plane SDK directory** when it finishes.
+
+With no path entered, xpl-forge checks saved settings, the managed SDK folder,
+and common local SDK directories. The CLI uses the same discovery and also
+accepts `--sdk-dir` and `XPLANE_SDK_DIR`.
 
 ### Standalone executable
 
@@ -170,8 +197,8 @@ python build_app.py
 The build includes Python, the UI, the CMake template, the Ghidra post-script,
 and the Python runtime dependencies. The native window uses the system
 webview. On Windows, install Microsoft Edge WebView2 Runtime if it is missing.
-Ghidra and Java are needed for decompilation to C pseudocode. CMake, a C++
-toolchain, and the X-Plane SDK are needed to build plugins.
+The Ghidra distribution is installed separately through **Auto-Install Ghidra**.
+CMake, a C++ toolchain, and the X-Plane SDK are needed to build plugins.
 
 Pass `--onedir` to build an executable alongside a support directory. Keep
 that directory together when moving or sharing it. Pass `--console` for
@@ -303,7 +330,8 @@ when you know the layout.
 
 - `CMake was not found`: install CMake and reopen the terminal, or set `CMAKE_EXE`.
 - `No XPLM headers found`: pass the SDK root that contains `CHeaders/XPLM/XPLMPlugin.h`.
-- `Ghidra analyzeHeadless was not found`: pass `--ghidra-dir` or set `GHIDRA_HOME`.
+- `Ghidra analyzeHeadless was not found`: use **Auto-Install Ghidra** in the
+  desktop app, pass `--ghidra-dir`, or set `GHIDRA_HOME`.
 - Ghidra script errors: check `decompiled/ghidra.log`. Ghidra needs Jython script
   support; the decoder falls back to Capstone if Ghidra fails.
 - `No LLM provider is configured`: set a provider, or accept offline heuristics.
