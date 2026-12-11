@@ -111,6 +111,29 @@ _FATAL_HEURISTIC_TOKENS = (
     "sRam",
     "__int128",
 )
+_MSVC_TLS_SYMBOLS = {"ThreadLocalStoragePointer", "_tls_index"}
+_MSVC_CRT_VOID_CALLS = {
+    "Init_thread_header",
+    "Init_thread_footer",
+    "Init_thread_abort",
+    "security_check_cookie",
+    "security_init_cookie",
+}
+_MSVC_CRT_SYMBOLS = _MSVC_CRT_VOID_CALLS | {
+    "Init_thread_epoch",
+    "DllMainCRTStartup",
+    "tmainCRTStartup",
+    "mainCRTStartup",
+    "CRT_INIT",
+    "atexit",
+    "onexit",
+    "onexitbegin",
+    "onexitend",
+}
+_CPP_TOKENS = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<name>[A-Za-z_]\w*)""",
+    re.DOTALL,
+)
 
 _MARKER_START = "// >>> xpl-forge function: {name} @ {address}"
 _MARKER_END = "// <<< xpl-forge function: {name}"
@@ -237,8 +260,10 @@ def find_body_open(text: str, start: int = 0) -> int:
 
 
 def match_brace(text: str, open_index: int) -> int:
-    """Return the index of the ``}`` that closes ``text[open_index]``."""
+    """Return the end of a brace or parenthesis group."""
 
+    opening = text[open_index]
+    closing = ")" if opening == "(" else "}"
     depth = 0
     index = open_index
     while index < len(text):
@@ -249,14 +274,67 @@ def match_brace(text: str, open_index: int) -> int:
         if char in "\"'":
             index = _skip_quoted(text, index)
             continue
-        if char == "{":
+        if char == opening:
             depth += 1
-        elif char == "}":
+        elif char == closing:
             depth -= 1
             if depth == 0:
                 return index
         index += 1
     return -1
+
+
+def _msvc_crt_name(name: str) -> str:
+    name = name.removeprefix("thunk_").removeprefix("__imp_").split("@", 1)[0].lstrip("_")
+    return name if name in _MSVC_CRT_SYMBOLS or name.startswith("scrt_") else ""
+
+
+def _runtime_stub(signature: str, name: str, reason: str) -> str:
+    returns_void = re.search(
+        r"\bvoid\s+(?:(?:__cdecl|__stdcall|__fastcall|__vectorcall)\s+)*" + re.escape(name) + r"\s*\(",
+        signature,
+    ) or re.search(r"->\s*void$", signature)
+    return_statement = "" if returns_void else "\n    return {};"
+    return "{\n    " + TODO_MARKER + ": " + reason + return_statement + "\n}"
+
+
+def _normalize_msvc_runtime(body: str, signature: str, name: str) -> str:
+    """Remove compiler-managed calls and replace code that depends on foreign TLS."""
+    symbols = [match for match in _CPP_TOKENS.finditer(body) if match.group("name")]
+    if any(match.group("name") in _MSVC_TLS_SYMBOLS for match in symbols):
+        return _runtime_stub(signature, name, "MSVC TLS artifact")
+
+    pieces: list[str] = []
+    cursor = 0
+    for match in symbols:
+        symbol = match.group("name")
+        if match.start() < cursor or symbol == "atexit":
+            # The C library supplies the public atexit function.
+            continue
+        crt = _msvc_crt_name(symbol)
+        if not crt:
+            continue
+        opening = match.end()
+        while opening < len(body) and body[opening].isspace():
+            opening += 1
+        if (
+            crt not in _MSVC_CRT_VOID_CALLS
+            or opening == len(body)
+            or body[opening] != "("
+            or body[:match.start()].rstrip().endswith(("::", ".", "->"))
+        ):
+            return _runtime_stub(signature, name, "MSVC CRT artifact")
+        closing = match_brace(body, opening)
+        if closing == -1:
+            return _runtime_stub(signature, name, "MSVC CRT artifact")
+        # Ghidra can pass compiler-generated globals with no declarations here.
+        pieces.extend((body[cursor:match.start()], "static_cast<void>(0)"))
+        cursor = closing + 1
+
+    if not pieces:
+        return body
+    pieces.append(body[cursor:])
+    return "{\n    " + TODO_MARKER + ": MSVC CRT artifact\n" + "".join(pieces)[1:]
 
 
 def extract_function_block(text: str, name: str) -> str | None:
@@ -455,7 +533,7 @@ class Reconstructor:
         while index < len(queue):
             name = queue[index]
             index += 1
-            if not name or name in reachable:
+            if not name or name in reachable or _msvc_crt_name(name):
                 continue
             reachable.add(name)
             queue.extend(adjacency.get(name, []))
@@ -468,11 +546,15 @@ class Reconstructor:
 
         reachable = self._reachable_names(list(self.callgraph.get("edges", [])))
         used_names: set[str] = set()
+        skipped_crt = []
         for record in functions:
             original = str(record.get("name") or "")
             if not original:
                 continue
             if record.get("is_external"):
+                continue
+            if _msvc_crt_name(original):
+                skipped_crt.append(original)
                 continue
             if not self.include_all and original not in reachable:
                 continue
@@ -505,6 +587,9 @@ class Reconstructor:
             self.units_by_name[name] = unit
             if unit.is_entry_point:
                 self._entries[original] = unit
+
+        if skipped_crt:
+            self.warnings.append("Skipped MSVC CRT definitions: " + ", ".join(sorted(set(skipped_crt))))
 
         # Always keep the five entry points, even if the decompiler missed them.
         for entry_name in REQUIRED_ENTRY_POINTS:
@@ -740,8 +825,7 @@ class Reconstructor:
             entry = ENTRY_POINTS[entry_name]
             body = _rename_entry_params(body, entry.params)
             signature = f'extern "C" PLUGIN_API {entry.returns} {entry_name}({entry.params})'
-            code = signature + "\n" + body
-            return signature, code
+            return signature, signature + "\n" + _normalize_msvc_runtime(body, signature, entry_name)
 
         declaration = re.sub(r'\bextern\s+"C"\s*', "", declaration)
         if not re.match(r"(?:\[\[[^\]]*\]\]\s*)*static\b", declaration):
@@ -749,8 +833,8 @@ class Reconstructor:
         if re.search(r"\b" + re.escape(unit.name) + r"\s*\(", declaration) is None:
             unit.notes.append("translated declaration does not contain the function name")
             return None
-        code = declaration + "\n" + body
-        return declaration, code
+        body = _normalize_msvc_runtime(body, declaration, unit.name)
+        return declaration, declaration + "\n" + body
 
     def _infer_local_types(self, text: str) -> str:
         """Type Ghidra locals that receive an XPLM function result.
@@ -1006,6 +1090,12 @@ class Reconstructor:
             "#include <string>",
             "#include <vector>",
             "#include <algorithm>",
+            "#if defined(IBM)",
+            "#  ifndef NOMINMAX",
+            "#    define NOMINMAX",
+            "#  endif",
+            "#  include <windows.h>",
+            "#endif",
             "",
         ]
         lines.extend(f'#include "{header}"' for header in headers)
