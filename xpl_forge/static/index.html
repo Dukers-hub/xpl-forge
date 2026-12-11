@@ -155,6 +155,10 @@
           <button class="btn primary" id="save-settings" type="button">Save settings</button>
           <span class="muted small" id="keys-status"></span>
         </div>
+        <div class="button-row pipeline-options">
+          <label><input id="full-translate" type="checkbox"> Translate entire codebase (no stubs, include callbacks)</label>
+          <label><input id="single-file" type="checkbox"> Single-file output</label>
+        </div>
       </div>
 
       <div class="panel terminal-panel">
@@ -162,6 +166,7 @@
           <h2>Live output</h2>
           <div class="button-row">
             <span class="job-state" id="job-state">idle</span>
+            <span class="muted small" id="translation-progress" role="status" hidden></span>
             <button class="btn small" id="clear-log" type="button">Clear</button>
           </div>
         </div>

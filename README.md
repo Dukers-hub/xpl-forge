@@ -107,9 +107,9 @@ xpl-forge run-all "C:/X-Plane 12/Resources/plugins/MyPlugin/win.xpl" \
 ```
 xpl-forge inspect <plugin.xpl> [-o DIR]
 xpl-forge decode <plugin.xpl> [-o DIR] [--ghidra-dir DIR] [--no-fallback]
-xpl-forge reconstruct <project_dir> [--sdk-dir DIR] [--include-all] [--max-functions N]
+xpl-forge reconstruct <project_dir> [--sdk-dir DIR] [--include-all] [--full-translate] [--single-file] [--max-functions N]
 xpl-forge build <project_dir> [--sdk-dir DIR] [--auto-fix-retries N] [--generator NAME]
-xpl-forge run-all <plugin.xpl> [--ghidra-dir DIR] [--sdk-dir DIR] [--project-dir DIR]
+xpl-forge run-all <plugin.xpl> [--ghidra-dir DIR] [--sdk-dir DIR] [--project-dir DIR] [--full-translate] [--single-file]
 xpl-forge patch strings <plugin.xpl> [--list] [--replace OLD=NEW] [-o OUT]
 xpl-forge patch bytes <plugin.xpl> --offset 0x1234 --hex deadbeef [-o OUT]
 xpl-forge gui [--browser] [--port PORT]
@@ -153,6 +153,19 @@ Desktop settings, including API keys entered in the app, are stored in
 environment and masks them in Settings. Keys set through `OPENAI_API_KEY` or
 `ANTHROPIC_API_KEY` also work. Keep the config file private. On Linux, it is
 written with mode `0600`.
+
+### Full translation
+
+Choose **Translate entire codebase (no stubs, include callbacks)** in
+**Pipeline & Settings**, or pass `--full-translate` to `reconstruct` or
+`run-all`. This mode needs Ghidra pseudocode and a configured LLM provider.
+It includes callbacks and other decoded functions outside the direct call
+graph. An explicit `--max-functions` sets a limit.
+
+Translation runs up to six requests in parallel within each dependency layer.
+The output is `src/plugin.cpp`. If a function lacks a complete translation, the
+run reports the function and keeps the previous source. **Single-file output**
+or `--single-file` additionally writes `decompiled/pseudocode_all.c`.
 
 ### Ghidra setup
 

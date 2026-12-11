@@ -111,6 +111,8 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         include_all=args.include_all,
         max_functions=args.max_functions,
         progress=_progress,
+        full_translate=args.full_translate,
+        single_file=args.single_file,
     )
     result = reconstructor.reconstruct()
     print(f"{TOOL_NAME} reconstruct: {args.project_dir}")
@@ -125,7 +127,7 @@ def _repair_handler(
     """Create a repair callback when auto-fix can actually help."""
 
     try:
-        reconstructor = Reconstructor(project_dir, sdk_dir=sdk_dir)
+        reconstructor = Reconstructor.for_repair(project_dir, sdk_dir=sdk_dir)
     except XplForgeError as exc:
         return None, f"auto-fix disabled: {exc}"
     if not reconstructor.llm.available:
@@ -186,7 +188,7 @@ def cmd_run_all(args: argparse.Namespace) -> int:
         plugin,
         project,
         ghidra_dir=args.ghidra_dir,
-        allow_fallback=not args.no_fallback,
+        allow_fallback=not (args.no_fallback or args.full_translate),
         progress=_progress,
     )
     print(f"  backend: {decoded.mode}, functions: {decoded.function_count}")
@@ -201,6 +203,8 @@ def cmd_run_all(args: argparse.Namespace) -> int:
         include_all=args.include_all,
         max_functions=args.max_functions,
         progress=_progress,
+        full_translate=args.full_translate,
+        single_file=args.single_file,
     )
     reconstructed = reconstructor.reconstruct()
     _print_reconstruction(reconstructed)
@@ -332,7 +336,6 @@ def build_parser() -> argparse.ArgumentParser:
     reconstruct.add_argument("project_dir", help="Project directory from inspect/decode")
     reconstruct.add_argument("--sdk-dir", help="X-Plane SDK root (optional, improves signatures)")
     reconstruct.add_argument("--include-all", action="store_true", help="Translate every function")
-    reconstruct.add_argument("--max-functions", type=int, default=200, help="Function limit (default 200)")
     reconstruct.set_defaults(func=cmd_reconstruct)
 
     build = subparsers.add_parser("build", help="Scaffold CMake, build and verify the plugin")
@@ -353,7 +356,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_all.add_argument("--generator", help="CMake generator, e.g. 'Ninja'")
     run_all.add_argument("--no-fallback", action="store_true", help="Fail instead of using Capstone")
     run_all.add_argument("--include-all", action="store_true", help="Translate every function")
-    run_all.add_argument("--max-functions", type=int, default=200, help="Function limit (default 200)")
+    for command in (reconstruct, run_all):
+        command.add_argument("--full-translate", action="store_true", help="Translate every function and callback with the LLM")
+        command.add_argument("--single-file", action="store_true", help="Also write decompiled/pseudocode_all.c")
+        command.add_argument("--max-functions", type=int, help="Function limit (default 200, unlimited in full mode)")
     run_all.set_defaults(func=cmd_run_all)
 
     gui = subparsers.add_parser("gui", help="Open the desktop application (requires xpl-forge[app])")

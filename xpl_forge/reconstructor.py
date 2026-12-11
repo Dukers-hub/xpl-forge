@@ -8,13 +8,16 @@ translated safely becomes a clearly marked stub, never silently broken code.
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import TOOL_NAME, __version__
 from .errors import ProjectLayoutError
+from .full_translation import address_number, addressed_strings, dependency_layers
 from .llm_client import LLMClient, LLMError
 from .sdk_reference import (
     DECOMPILER_ARTIFACTS,
@@ -130,9 +133,29 @@ _MSVC_CRT_SYMBOLS = _MSVC_CRT_VOID_CALLS | {
     "onexitbegin",
     "onexitend",
 }
+_GCC_STARTUP_SYMBOLS = {
+    "_start", "_init", "_fini", "__main", "__libc_start_main", "frame_dummy",
+    "__do_global_dtors_aux", "__libc_csu_init", "__libc_csu_fini",
+    "_pei386_runtime_relocator", "__gcc_register_frame", "__gcc_deregister_frame",
+    "register_tm_clones", "deregister_tm_clones",
+}
+_CALLBACK_REGISTRATION = {
+    "XPLMRegisterFlightLoopCallback", "XPLMCreateWindowEx",
+    "XPLMCreateMenu", "XPLMRegisterCommandHandler",
+}
 _CPP_TOKENS = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<name>[A-Za-z_]\w*)""",
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<address>\b0[xX][0-9a-fA-F]+\b)|(?P<name>[A-Za-z_]\w*)""",
     re.DOTALL,
+)
+_HANDLE_ASSIGNMENT = re.compile(
+    r"\b(DAT_[0-9a-fA-F]+)\s*=\s*(?:\([^();]*\)\s*)*"
+    r"(XPLMFindDataRef|XPLMFindCommand|XPLMCreateCommand)\s*\("
+)
+_TRIVIAL_BODY = re.compile(
+    r"(?:(?:return\s*(?:(?:\([^()]+\)\s*)*"
+    r"(?:[-+]?(?:0x[0-9a-f]+|(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)[ulf]*"
+    r"|false|true|nullptr|\{\s*\}))?\s*;)|;)?",
+    re.IGNORECASE,
 )
 
 _MARKER_START = "// >>> xpl-forge function: {name} @ {address}"
@@ -154,12 +177,13 @@ class FunctionUnit:
     is_entry_point: bool
     pseudocode: str = ""
     pseudocode_path: str = ""
-    callees: list[str] = field(default_factory=list)
+    callees: list[str] = dataclass_field(default_factory=list)
     status: str = "pending"
     todo_count: int = 0
-    notes: list[str] = field(default_factory=list)
+    notes: list[str] = dataclass_field(default_factory=list)
     signature: str = ""
     code: str = ""
+    decoded_signature: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,7 +212,7 @@ class ReconstructResult:
     mode: str
     provider: str
     model: str
-    warnings: list[str] = field(default_factory=list)
+    warnings: list[str] = dataclass_field(default_factory=list)
 
     def counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -287,6 +311,25 @@ def match_brace(text: str, open_index: int) -> int:
 def _msvc_crt_name(name: str) -> str:
     name = name.removeprefix("thunk_").removeprefix("__imp_").split("@", 1)[0].lstrip("_")
     return name if name in _MSVC_CRT_SYMBOLS or name.startswith("scrt_") else ""
+
+
+def _cpp_identifiers(text: str) -> set[str]:
+    return {match["name"] for match in _CPP_TOKENS.finditer(text) if match["name"]}
+
+
+def _code_references(text: str) -> set[str]:
+    return {token for match in _CPP_TOKENS.finditer(text) if (token := match["name"] or match["address"])}
+
+
+def _trivial_function(text: str) -> bool:
+    opening = find_body_open(text)
+    if opening == -1:
+        return False
+    closing = match_brace(text, opening)
+    if closing == -1:
+        return False
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", text[opening + 1:closing], flags=re.DOTALL)
+    return _TRIVIAL_BODY.fullmatch(body.strip()) is not None
 
 
 def _runtime_stub(signature: str, name: str, reason: str) -> str:
@@ -419,8 +462,12 @@ class Reconstructor:
         sdk_dir: str | Path | None = None,
         llm: LLMClient | None = None,
         include_all: bool = False,
-        max_functions: int = 200,
+        max_functions: int | None = None,
         progress: Callable[[str], None] | None = None,
+        *,
+        full_translate: bool = False,
+        single_file: bool = False,
+        translation_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         self.project_dir = Path(project_dir)
         self.manifest = self._load_manifest()
@@ -429,8 +476,11 @@ class Reconstructor:
         self.decompiled_dir = self.project_dir / "decompiled"
         self.sdk_dir = resolve_sdk_dir(sdk_dir)
         self.include_all = include_all
-        self.max_functions = max_functions
+        self.full_translate = full_translate
+        self.single_file = single_file
+        self.max_functions = 200 if max_functions is None and not full_translate else max_functions
         self.progress = progress or (lambda _message: None)
+        self.translation_progress = translation_progress or (lambda _done, _total: None)
         self.warnings: list[str] = []
         self.units: list[FunctionUnit] = []
         self.units_by_name: dict[str, FunctionUnit] = {}
@@ -440,6 +490,25 @@ class Reconstructor:
         self.existing_report: dict[str, Any] = {}
         self._entries: dict[str, FunctionUnit] = {}
         self._load_units()
+        self.full_context: dict[str, dict[str, str]] = {}
+        self.full_dependencies: dict[str, set[str]] = {}
+
+    @classmethod
+    def for_repair(cls, project_dir: str | Path, **kwargs: Any) -> Reconstructor:
+        """Reuse the mode and selection of the generated source being repaired."""
+        try:
+            report = read_json(Path(project_dir) / "reconstruction_report.json")
+        except (OSError, ValueError):
+            report = {}
+        options = report.get("options", {}) if isinstance(report, dict) else {}
+        return cls(
+            project_dir,
+            full_translate=bool(options.get("full_translate")),
+            single_file=bool(options.get("single_file")),
+            include_all=bool(options.get("include_all")),
+            max_functions=options.get("max_functions"),
+            **kwargs,
+        )
 
     # -- loading -------------------------------------------------------
 
@@ -553,10 +622,10 @@ class Reconstructor:
                 continue
             if record.get("is_external"):
                 continue
-            if _msvc_crt_name(original):
+            if _msvc_crt_name(original) or (self.full_translate and original in _GCC_STARTUP_SYMBOLS):
                 skipped_crt.append(original)
                 continue
-            if not self.include_all and original not in reachable:
+            if not (self.include_all or self.full_translate) and original not in reachable:
                 continue
             address = str(record.get("address") or "0x0")
             name = sanitize_identifier(original)
@@ -582,6 +651,7 @@ class Reconstructor:
                 pseudocode=pseudocode,
                 pseudocode_path=relative,
                 callees=[str(item) for item in record.get("callees", []) or []],
+                decoded_signature=str(record.get("signature") or ""),
             )
             self.units.append(unit)
             self.units_by_name[name] = unit
@@ -589,7 +659,7 @@ class Reconstructor:
                 self._entries[original] = unit
 
         if skipped_crt:
-            self.warnings.append("Skipped MSVC CRT definitions: " + ", ".join(sorted(set(skipped_crt))))
+            self.warnings.append("Skipped CRT definitions: " + ", ".join(sorted(set(skipped_crt))))
 
         # Always keep the five entry points, even if the decompiler missed them.
         for entry_name in REQUIRED_ENTRY_POINTS:
@@ -608,7 +678,7 @@ class Reconstructor:
             self._entries[entry_name] = unit
             self.warnings.append(f"Entry point {entry_name} was not found in the decode output; emitting a stub.")
 
-        if len(self.units) > self.max_functions:
+        if self.max_functions is not None and len(self.units) > self.max_functions:
             self.warnings.append(
                 f"{len(self.units)} functions selected; only {self.max_functions} will be translated."
             )
@@ -621,7 +691,8 @@ class Reconstructor:
             self._entries = {unit.original_name: unit for unit in self.units if unit.is_entry_point}
 
         self.units.sort(key=lambda unit: (not unit.is_entry_point, unit.order))
-        self.units = self._dependency_order()
+        if not self.full_translate:
+            self.units = self._dependency_order()
         self.units_by_name = {unit.name: unit for unit in self.units}
         self._merge_existing_report()
 
@@ -701,6 +772,239 @@ class Reconstructor:
         if unit.name in ENTRY_POINTS:
             return unit.name
         return None
+
+    def _prepare_full_context(self) -> None:
+        try:
+            symbols = read_json(self.decompiled_dir / "symbols.json")
+        except (OSError, ValueError):
+            symbols = {}
+        if not isinstance(symbols, dict):
+            symbols = {}
+        strings = addressed_strings(self.manifest, symbols, self.callgraph.get("image_base"))
+        addresses = {
+            address_number(unit.address): unit.name for unit in self.units
+            if address_number(unit.address) is not None
+        }
+        aliases = {unit.original_name: unit.name for unit in self.units}
+        aliases.update({unit.name: unit.name for unit in self.units})
+        pointer_targets = {
+            address_number(address): aliases[symbol]
+            for address, symbol in symbols.get("function_pointers", {}).items() if symbol in aliases
+        }
+        signatures: dict[str, str] = {}
+        globals_: dict[str, str] = {}
+        types: dict[str, str] = {}
+        literals: dict[str, str] = {}
+        handles: dict[str, str] = {}
+        for unit in self.units:
+            for symbol, call in _HANDLE_ASSIGNMENT.findall(unit.pseudocode):
+                kind = "XPLMDataRef" if call == "XPLMFindDataRef" else "XPLMCommandRef"
+                handles[symbol] = kind
+                globals_[symbol] = f"static {kind} {symbol} = nullptr;"
+
+        self.full_dependencies = {unit.name: set() for unit in self.units}
+        for edge in self.callgraph.get("edges", []):
+            caller, callee = aliases.get(edge.get("from")), aliases.get(edge.get("to"))
+            if caller and callee and caller != callee:
+                self.full_dependencies[caller].add(callee)
+
+        for unit in self.units:
+            referenced = _code_references(unit.pseudocode) | set(unit.callees)
+            for token in sorted(referenced):
+                if not token.startswith(("DAT_", "FUN_", "LAB_", "PTR_", "0x", "0X")):
+                    continue
+                address = address_number(token)
+                if address in pointer_targets:
+                    aliases[token] = pointer_targets[address]
+                elif address in addresses and token.startswith(("FUN_", "LAB_", "0x", "0X")):
+                    aliases[token] = addresses[address]
+                elif address in strings and token.startswith("DAT_") and token not in handles:
+                    literals[token] = strings[address]
+                    globals_[token] = f"static const char {token}[] = {_cpp_string(strings[address])};"
+            self.full_dependencies[unit.name].update(
+                target for symbol in referenced if (target := aliases.get(symbol)) and target != unit.name
+            )
+
+        self.full_context = {
+            "signatures": signatures, "globals": globals_, "types": types,
+            "strings": literals, "handles": handles, "aliases": aliases,
+        }
+
+    def _full_system_prompt(self, sdk_names: list[str]) -> str:
+        return "\n".join([
+            "Translate one decompiled X-Plane function to complete, idiomatic C++17.",
+            'Return a JSON object with "code" (one complete function), "types" (a map of type names to C++ definitions),',
+            'and "globals" (a map of shared variable names to C++ definitions). Use empty maps when appropriate.',
+            "Preserve every branch, loop, calculation and XPLM call, including indirect callbacks passed as values.",
+            "Keep the target function's name, parameter types and return type consistent with its call sites and ABI.",
+            "No stubs, placeholder returns, guessed APIs, unresolved binary addresses, TODO bodies, or omitted logic.",
+            "Only use an empty or constant-return body if that is the actual behavior in the input.",
+            "Reuse shared declarations and translated signatures exactly. Define each new shared type or variable once.",
+            "Keep shared variable identifiers from the original pseudocode so other functions can reference them.",
+            "Skip compiler-managed CRT startup and replace foreign TLS with native C++ storage if the logic requires it.",
+            "Use the canonical callback names in the supplied address map. Use resolved string arrays without taking their address.",
+            "Use fixed-width integer types and the SDK prototypes. Do not include headers or preprocessor directives.",
+            "SDK prototypes:",
+            prompt_table(sdk_names) or "(none)",
+        ])
+
+    def _full_user_prompt(
+        self, unit: FunctionUnit, context: dict[str, dict[str, str]], feedback: str,
+    ) -> str:
+        identifiers = _code_references(unit.pseudocode)
+        dependencies = self.full_dependencies[unit.name]
+        shared = {
+            "callees": {
+                name: context["signatures"].get(name) or self.units_by_name[name].decoded_signature
+                for name in sorted(dependencies)
+            },
+            "callbacks": {key: context["aliases"][key] for key in sorted(identifiers & context["aliases"].keys())},
+            "types": context["types"],
+            "globals": {key: value for key, value in context["globals"].items() if key in identifiers},
+            "handles": {key: value for key, value in context["handles"].items() if key in identifiers},
+            "strings": {key: value for key, value in context["strings"].items() if key in identifiers},
+            **self._hints_for(unit),
+        }
+        entry = self._entry_for(unit)
+        signature = ENTRY_POINTS[entry].prototype if entry else unit.decoded_signature
+        return "\n".join([
+            f"Function: {unit.original_name}", f"Emit function name: {unit.name}",
+            f"Required signature: {context['signatures'].get(unit.name) or signature}",
+            f"Target: {self.manifest.get('plugin', {}).get('platform', 'unknown')}",
+            "Shared context:", json.dumps(shared, ensure_ascii=True),
+            "Ghidra pseudocode:", unit.pseudocode,
+            feedback,
+        ])
+
+    def _full_translation(
+        self, unit: FunctionUnit, context: dict[str, dict[str, str]], feedback: str = "",
+    ) -> tuple[str, str, dict[str, dict[str, str]]]:
+        system = self._full_system_prompt(self._used_sdk_names(unit.pseudocode))
+        for attempt in range(2):
+            try:
+                answer = self.llm.complete_json(system, self._full_user_prompt(unit, context, feedback))
+                return self._validate_full_response(unit, context, answer)
+            except LLMError as exc:
+                if attempt:
+                    raise LLMError(f"Full translation failed for {unit.name}: {exc}") from exc
+                feedback += f"\nFix the previous response: {exc}"
+        raise AssertionError("Full translation did not complete")
+
+    def _validate_full_response(
+        self, unit: FunctionUnit, context: dict[str, dict[str, str]], answer: dict[str, Any],
+    ) -> tuple[str, str, dict[str, dict[str, str]]]:
+        code = answer.get("code")
+        finalized = self._finalize(code, unit) if isinstance(code, str) else None
+        if finalized is None:
+            raise LLMError("A complete function definition is required.")
+        signature, code = finalized
+        problems = self._validate(unit, signature, code, strict=False)
+        if TODO_MARKER in code or (_trivial_function(code) and not _trivial_function(unit.pseudocode)):
+            problems.append("the response replaced original logic with a stub")
+        original_symbols = _code_references(unit.pseudocode)
+        translated_symbols = _code_references(code)
+        registration = original_symbols & _CALLBACK_REGISTRATION
+        if registration:
+            missing_registrations = registration - translated_symbols
+            if missing_registrations:
+                problems.append("preserve callback registration through " + ", ".join(sorted(missing_registrations)))
+            aliases = context["aliases"]
+            callback_targets = {aliases[name] for name in original_symbols & aliases.keys()} - {unit.name}
+            if callback_targets - translated_symbols:
+                problems.append("retain the referenced callbacks: " + ", ".join(sorted(callback_targets - translated_symbols)))
+        expected = context["signatures"].get(unit.name)
+        if expected and expected != signature:
+            problems.append(f"keep the existing signature {expected}")
+
+        declarations: dict[str, dict[str, str]] = {}
+        for field in ("types", "globals"):
+            values = answer.get(field, {})
+            if not isinstance(values, dict):
+                raise LLMError(f"{field} must be an object of named C++ declarations.")
+            declarations[field] = {}
+            for name, definition in values.items():
+                if (
+                    not re.fullmatch(r"[A-Za-z_]\w*", name) or not isinstance(definition, str)
+                    or not definition.rstrip().endswith(";")
+                    or re.search(r"(?m)^\s*#", definition) or TODO_MARKER in definition
+                    or name not in _cpp_identifiers(definition) or name in self.units_by_name
+                ):
+                    raise LLMError(f"Invalid shared {field} declaration for {name!r}.")
+                definition = definition.strip()
+                if name in context[field] and definition != context[field][name]:
+                    problems.append(f"reuse the existing {name} declaration exactly")
+                declarations[field][name] = definition
+
+        known = set(self.units_by_name) | context["globals"].keys() | context["types"].keys()
+        known.update(declarations["globals"], declarations["types"])
+        declaration_code = "\n".join(definition for values in declarations.values() for definition in values.values())
+        for name in sorted(_code_references(code + "\n" + declaration_code) - known):
+            if (
+                name in _MSVC_TLS_SYMBOLS or (name != "atexit" and _msvc_crt_name(name))
+                or name in _GCC_STARTUP_SYMBOLS or self.full_context["aliases"].get(name, name) != name
+                or any(artifact in name for artifact in DECOMPILER_ARTIFACTS)
+                or re.fullmatch(r"param_\d+", name)
+            ):
+                problems.append(f"unresolved decompiler symbol {name}")
+                break
+        if problems:
+            raise LLMError("; ".join(problems))
+        return signature, code, declarations
+
+    def _accept_full_translation(
+        self, unit: FunctionUnit, translation: tuple[str, str, dict[str, dict[str, str]]],
+    ) -> None:
+        signature, code, declarations = translation
+        for field, values in declarations.items():
+            for name, definition in values.items():
+                existing = self.full_context[field].get(name, definition)
+                if existing != definition:
+                    raise LLMError(f"{unit.name} disagreed on shared declaration {name}.")
+        for field, values in declarations.items():
+            self.full_context[field].update(values)
+        self.full_context["signatures"][unit.name] = signature
+        unit.signature, unit.code = signature, code
+        unit.status = "translated"
+        unit.todo_count = 0
+
+    def _reconstruct_full(self) -> list[FunctionUnit]:
+        if not self.llm.available:
+            raise LLMError("Full translation requires a configured LLM provider.")
+        if self.mode == "assembly":
+            raise ProjectLayoutError("Full translation requires Ghidra pseudocode. Re-run Decode with Ghidra.")
+        missing = [unit.name for unit in self.units if not unit.pseudocode.strip()]
+        if missing:
+            names = ", ".join(missing[:10])
+            raise ProjectLayoutError(f"Full translation requires pseudocode for all selected functions. Missing: {names}.")
+
+        self._prepare_full_context()
+        ordered: list[FunctionUnit] = []
+        self.translation_progress(0, len(self.units))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for layer in dependency_layers(self.full_dependencies):
+                snapshot = {field: values.copy() for field, values in self.full_context.items()}
+                pending = [
+                    (self.units_by_name[name], pool.submit(self._full_translation, self.units_by_name[name], snapshot))
+                    for name in layer
+                ]
+                try:
+                    for unit, future in pending:
+                        translation = future.result()
+                        try:
+                            self._accept_full_translation(unit, translation)
+                        except LLMError as conflict:
+                            translation = pool.submit(
+                                self._full_translation, unit, self.full_context, str(conflict),
+                            ).result()
+                            self._accept_full_translation(unit, translation)
+                        ordered.append(unit)
+                        self.translation_progress(len(ordered), len(self.units))
+                        self.progress(f"Translated {len(ordered)} / {len(self.units)} functions")
+                except Exception:
+                    for _, future in pending:
+                        future.cancel()
+                    raise
+        return ordered
 
     def _used_sdk_names(self, text: str) -> list[str]:
         names = set(re.findall(r"\b(XPLM[A-Za-z0-9_]+|XP[A-Z][A-Za-z0-9_]+)\b", text))
@@ -825,7 +1129,9 @@ class Reconstructor:
             entry = ENTRY_POINTS[entry_name]
             body = _rename_entry_params(body, entry.params)
             signature = f'extern "C" PLUGIN_API {entry.returns} {entry_name}({entry.params})'
-            return signature, signature + "\n" + _normalize_msvc_runtime(body, signature, entry_name)
+            if not self.full_translate:
+                body = _normalize_msvc_runtime(body, signature, entry_name)
+            return signature, signature + "\n" + body
 
         declaration = re.sub(r'\bextern\s+"C"\s*', "", declaration)
         if not re.match(r"(?:\[\[[^\]]*\]\]\s*)*static\b", declaration):
@@ -833,7 +1139,8 @@ class Reconstructor:
         if re.search(r"\b" + re.escape(unit.name) + r"\s*\(", declaration) is None:
             unit.notes.append("translated declaration does not contain the function name")
             return None
-        body = _normalize_msvc_runtime(body, declaration, unit.name)
+        if not self.full_translate:
+            body = _normalize_msvc_runtime(body, declaration, unit.name)
         return declaration, declaration + "\n" + body
 
     def _infer_local_types(self, text: str) -> str:
@@ -1021,21 +1328,26 @@ class Reconstructor:
     def reconstruct(self) -> ReconstructResult:
         """Translate all selected functions and write ``src/plugin.cpp``."""
 
-        # Keep the five entry points last, in a predictable order, so the file
-        # is easy to review.
-        dependency_order = self._dependency_order()
+        dependency_order = self._reconstruct_full() if self.full_translate else self._dependency_order()
         ordered = [unit for unit in dependency_order if not unit.is_entry_point] + [
             self._entries[name] for name in REQUIRED_ENTRY_POINTS if name in self._entries
         ]
 
-        total = len(ordered)
-        for index, unit in enumerate(ordered, start=1):
-            self.progress(f"[{index}/{total}] {unit.name} ({'+'.join(unit.callees[:3]) or 'no calls'})")
-            self._translate_unit(unit)
+        if not self.full_translate:
+            total = len(ordered)
+            for index, unit in enumerate(ordered, start=1):
+                self.progress(f"[{index}/{total}] {unit.name} ({'+'.join(unit.callees[:3]) or 'no calls'})")
+                self._translate_unit(unit)
 
         source_path = ensure_dir(self.project_dir / "src") / "plugin.cpp"
         headers = self._required_headers()
         source = self._render_source(ordered, headers)
+        if self.single_file:
+            combined = "\n\n".join(
+                f"// {unit.original_name} @ {unit.address}\n{unit.pseudocode.rstrip()}"
+                for unit in sorted(ordered, key=lambda item: item.order) if unit.pseudocode.strip()
+            )
+            write_text(self.decompiled_dir / "pseudocode_all.c", combined + "\n")
         write_text(source_path, source)
 
         report_path = self.project_dir / "reconstruction_report.json"
@@ -1050,6 +1362,7 @@ class Reconstructor:
             warnings=self.warnings,
         )
         self._write_report(result, headers)
+        self.existing_report = {}
         return result
 
     def _required_headers(self) -> list[str]:
@@ -1057,6 +1370,9 @@ class Reconstructor:
         tokens: set[str] = set()
         for unit in self.units:
             tokens.update(self._used_sdk_names(unit.code))
+        for field in ("types", "globals"):
+            for definition in self.full_context.get(field, {}).values():
+                tokens.update(self._used_sdk_names(definition))
         for token in sorted(tokens):
             if token in ENTRY_POINTS:
                 continue
@@ -1100,15 +1416,27 @@ class Reconstructor:
         ]
         lines.extend(f'#include "{header}"' for header in headers)
         lines.extend(["", PLUGIN_API_BLOCK, HELPER_BLOCK, ""])
+        if self.full_translate:
+            lines.extend([self._shared_section("types", self.full_context["types"]), ""])
         for unit in ordered:
             if unit.signature:
                 lines.append(unit.signature + ";")
         lines.append("")
+        if self.full_translate:
+            lines.extend([self._shared_section("globals", self.full_context["globals"]), ""])
         for unit in ordered:
             start = _MARKER_START.format(name=unit.name, address=unit.address)
             end = _MARKER_END.format(name=unit.name)
             lines.extend([start, unit.code, end, ""])
         return "\n".join(lines).rstrip() + "\n"
+
+    @staticmethod
+    def _shared_section(field: str, declarations: dict[str, str]) -> str:
+        return "\n".join([
+            f"// >>> xpl-forge shared {field}",
+            *declarations.values(),
+            f"// <<< xpl-forge shared {field}",
+        ])
 
     def _write_report(self, result: ReconstructResult, headers: list[str]) -> None:
         counts = result.counts()
@@ -1135,6 +1463,13 @@ class Reconstructor:
                 "plugin_metadata": self.metadata,
                 "headers": headers,
                 "counts": counts,
+                "options": {
+                    "full_translate": self.full_translate,
+                    "single_file": self.single_file,
+                    "include_all": self.include_all,
+                    "max_functions": self.max_functions,
+                },
+                "shared_declarations": {field: self.full_context.get(field, {}) for field in ("types", "globals")},
                 "functions": functions,
                 "todos": todos,
                 "warnings": result.warnings,
@@ -1167,6 +1502,8 @@ class Reconstructor:
             + (unit.code or self._read_unit_code(unit))
             + "\n\nReturn a corrected complete function definition. Keep the behaviour."
         )
+        if self.full_translate:
+            return self._repair_full_function(unit, feedback)
         response = self._translate_with_llm(unit, feedback=feedback)
         if not response:
             return False
@@ -1187,6 +1524,32 @@ class Reconstructor:
         unit.todo_count = code.count(TODO_MARKER)
         unit.notes.append(f"repaired after compiler feedback (was {previous_status})")
         self._replace_unit_in_source(unit)
+        self._update_report_after_repair(unit)
+        return True
+
+    def _repair_full_function(self, unit: FunctionUnit, feedback: str) -> bool:
+        if not self.full_context:
+            self._prepare_full_context()
+            self.full_context["signatures"].update(
+                (item.name, item.signature) for item in self.units if item.signature
+            )
+            for field in ("types", "globals"):
+                self.full_context[field].update(
+                    self.existing_report.get("shared_declarations", {}).get(field, {})
+                )
+        try:
+            signature, code, proposed = self._full_translation(unit, self.full_context, feedback)
+        except LLMError as exc:
+            self.warnings.append(str(exc))
+            return False
+        shared = {field: self.full_context[field] | proposed[field] for field in ("types", "globals")}
+        if not self._replace_unit_in_source(unit, code=code, shared=shared):
+            return False
+        self.full_context.update(shared)
+        self.full_context["signatures"][unit.name] = signature
+        unit.signature, unit.code = signature, code
+        unit.status = "repaired"
+        unit.todo_count = 0
         self._update_report_after_repair(unit)
         return True
 
@@ -1237,20 +1600,44 @@ class Reconstructor:
         ]
         data.setdefault("generated_at", utc_now_iso())
         data.setdefault("schema_version", 1)
+        if self.full_translate:
+            data["shared_declarations"] = {field: self.full_context[field] for field in ("types", "globals")}
         write_json(path, data)
+        self.existing_report = data
 
-    def _replace_unit_in_source(self, unit: FunctionUnit) -> None:
+    def _replace_unit_in_source(
+        self,
+        unit: FunctionUnit,
+        *,
+        code: str | None = None,
+        shared: dict[str, dict[str, str]] | None = None,
+    ) -> bool:
         source_path = self.project_dir / "src" / "plugin.cpp"
         if not source_path.is_file():
-            return
+            return False
         text = read_text(source_path)
         start = re.escape(_MARKER_START.format(name=unit.name, address=unit.address))
         end = re.escape(_MARKER_END.format(name=unit.name))
         pattern = re.compile(start + r".*?" + end, re.DOTALL)
-        replacement = _MARKER_START.format(name=unit.name, address=unit.address) + "\n" + unit.code + "\n" + _MARKER_END.format(name=unit.name)
+        body = unit.code if code is None else code
+        replacement = _MARKER_START.format(name=unit.name, address=unit.address) + "\n" + body + "\n" + _MARKER_END.format(name=unit.name)
         new_text, count = pattern.subn(lambda _match: replacement, text, count=1)
-        if count:
-            write_text(source_path, new_text)
+        if not count:
+            return False
+        if shared is not None:
+            for field, declarations in shared.items():
+                boundary = re.compile(rf"// >>> xpl-forge shared {field}\n.*?// <<< xpl-forge shared {field}", re.DOTALL)
+                new_text, count = boundary.subn(lambda _match: self._shared_section(field, declarations), new_text, count=1)
+                if not count:
+                    return False
+            tokens = self._used_sdk_names(body + "\n" + "\n".join(
+                definition for declarations in shared.values() for definition in declarations.values()
+            ))
+            new_headers = sorted({header_for(token) or type_header(token) or "" for token in tokens} - {""})
+            includes = "".join(f'#include "{header}"\n' for header in new_headers if f'#include "{header}"' not in text)
+            new_text = new_text.replace('#include "XPLMPlugin.h"', includes + '#include "XPLMPlugin.h"', 1)
+        write_text(source_path, new_text)
+        return True
 
 
 def _rename_entry_params(body: str, params: str) -> str:
@@ -1284,8 +1671,11 @@ def reconstruct_project(
     sdk_dir: str | Path | None = None,
     llm: LLMClient | None = None,
     include_all: bool = False,
-    max_functions: int = 200,
+    max_functions: int | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    full_translate: bool = False,
+    single_file: bool = False,
 ) -> ReconstructResult:
     """Convenience wrapper around :class:`Reconstructor`."""
 
@@ -1296,4 +1686,6 @@ def reconstruct_project(
         include_all=include_all,
         max_functions=max_functions,
         progress=progress,
+        full_translate=full_translate,
+        single_file=single_file,
     ).reconstruct()

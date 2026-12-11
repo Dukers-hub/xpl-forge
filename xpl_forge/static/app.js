@@ -501,6 +501,8 @@
         ghidra_dir: $("#set-ghidra").value.trim() || undefined,
         sdk_dir: changedToolDir("sdk") || undefined,
         auto_fix_retries: 3,
+        full_translate: $("#full-translate").checked,
+        single_file: $("#single-file").checked,
       };
       if (stage === "reconstruct" || stage === "build") {
         body.project_dir = projectDirForApi();
@@ -554,6 +556,10 @@
   function handleLogEvent(event) {
     if (event.type === "log") {
       appendLog(event.line, event.stream || "stdout");
+    } else if (event.type === "translation-progress") {
+      const progress = $("#translation-progress");
+      progress.textContent = `Translated ${event.completed} / ${event.total} functions`;
+      progress.hidden = false;
     } else if (event.type === "error") {
       appendLog(event.message, "stderr", "error");
     } else if (event.type === "job") {
@@ -561,6 +567,7 @@
       state.job = job;
       const status = (job && job.status) || event.status || "running";
       if (status === "running" || status === "started") {
+        if (event.status === "started") $("#translation-progress").hidden = true;
         setStageBusy(true);
         updateJobState("running", "");
         return;

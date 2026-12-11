@@ -1,0 +1,222 @@
+"""Regression tests for full-mode coverage, shared context, and failures."""
+
+import json
+import shutil
+import subprocess
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+from xpl_forge.cli import build_parser
+from xpl_forge.errors import LLMError
+from xpl_forge.full_translation import dependency_layers
+from xpl_forge.llm_client import LLMClient, LLMConfig
+from xpl_forge.reconstructor import Reconstructor
+from xpl_forge.util import read_json, write_json
+
+
+@pytest.fixture
+def decoded_project(tmp_path):
+    decoded = tmp_path / "decompiled"
+    (decoded / "pseudocode").mkdir(parents=True)
+    bodies = {
+        "XPluginStart": """
+int XPluginStart(char *outName, char *outSig, char *outDesc) {
+    DAT_400400 = XPLMFindDataRef(&DAT_401010);
+    state.counter = 1;
+    XPLMDebugString(&DAT_401030);
+    XPLMRegisterFlightLoopCallback(PTR_DAT_401080, -1.0, 0);
+    return 1;
+}
+""",
+        "XPluginStop": "void XPluginStop(void) {}",
+        "XPluginEnable": "int XPluginEnable(void) { return 1; }",
+        "XPluginDisable": "void XPluginDisable(void) {}",
+        "XPluginReceiveMessage": "void XPluginReceiveMessage(int from, intptr_t msg, void *data) {}",
+        "flight_loop": """
+float flight_loop(float elapsed, float simulator, int counter, void *refcon) {
+    if (counter % 2 == 0) {
+        XPLMSetDatai(DAT_400400, state.counter++);
+    }
+    return -elapsed;
+}
+""",
+        "_Init_thread_header": "void _Init_thread_header(int *state) { *state = 0; }",
+        "__do_global_dtors_aux": "void __do_global_dtors_aux(void) {}",
+    }
+    records = []
+    for order, (name, body) in enumerate(bodies.items()):
+        path = f"pseudocode/{name}.c"
+        (decoded / path).write_text(body, encoding="utf-8")
+        records.append({
+            "name": name, "address": hex(0x402000 + order * 0x100),
+            "order": order, "signature": body.split("{", 1)[0].strip(), "pseudocode": path, "callees": [],
+        })
+    write_json(decoded / "callgraph.json", {
+        "mode": "ghidra", "image_base": "0x400000", "functions": records, "edges": [],
+    })
+    write_json(decoded / "symbols.json", {
+        "strings": {"0x401030": "fixture callback enabled"},
+        "function_pointers": {"0x401080": "flight_loop"},
+    })
+    write_json(tmp_path / "manifest.json", {
+        "plugin": {"file_name": "fixture.xpl", "platform": "windows"},
+        "binary": {"format": "PE", "image_base": 0x400000, "sections": [
+            {"name": ".rdata", "virtual_address": 0x1000, "offset": 0x80},
+        ]},
+        "strings": {"by_section": {".rdata": [{"offset": 0x90, "value": "sim/test/callback"}]}},
+    })
+    return tmp_path, bodies
+
+
+def test_full_translation_includes_address_only_callback(decoded_project, monkeypatch):
+    project, bodies = decoded_project
+    llm = LLMClient(LLMConfig(provider="ollama", model="fixture"))
+    parallel = Barrier(2, timeout=5)
+
+    def complete(system, user):
+        assert "No stubs" in system
+        name = user.splitlines()[0].removeprefix("Function: ")
+        code = bodies[name]
+        types, globals_ = {}, {}
+        if name in {"XPluginStop", "XPluginDisable"}:
+            parallel.wait()
+        if name == "flight_loop":
+            types = {"FixtureState": "struct FixtureState { int counter; };"}
+            globals_ = {"state": "static FixtureState state{};"}
+            assert '"DAT_400400": "XPLMDataRef"' in user
+        if name == "XPluginStart":
+            context = json.loads(user.split("Shared context:\n", 1)[1].split("\nGhidra pseudocode:", 1)[0])
+            assert context["callbacks"]["PTR_DAT_401080"] == "flight_loop"
+            assert "static float flight_loop" in context["callees"]["flight_loop"]
+            assert context["types"]["FixtureState"] == "struct FixtureState { int counter; };"
+            assert context["globals"]["state"] == "static FixtureState state{};"
+            assert context["strings"] == {
+                "DAT_401010": "sim/test/callback",
+                "DAT_401030": "fixture callback enabled",
+            }
+            code = code.replace("PTR_DAT_401080", "flight_loop").replace("&DAT_", "DAT_")
+            code = code.replace("-1.0, 0", "-1.0f, nullptr")
+        return json.dumps({"code": code, "types": types, "globals": globals_})
+
+    monkeypatch.setattr(llm, "complete", complete)
+    progress = []
+    reconstructor = Reconstructor(
+        project, llm=llm, full_translate=True, single_file=True,
+        translation_progress=lambda done, total: progress.append((done, total)),
+    )
+    result = reconstructor.reconstruct()
+    source = result.source_path.read_text(encoding="utf-8")
+    assert progress == [(done, 6) for done in range(7)]
+    assert result.counts() == {"translated": 6}
+    assert "return -elapsed;" in source
+    assert "XPLMRegisterFlightLoopCallback(flight_loop" in source
+    assert 'static const char DAT_401010[] = "sim/test/callback";' in source
+    assert "static XPLMDataRef DAT_400400 = nullptr;" in source
+    assert source.count("struct FixtureState { int counter; };") == 1
+    assert "_Init_thread_header" not in source
+    assert "__do_global_dtors_aux" not in source
+    assert "PTR_DAT_401080" in (project / "decompiled/pseudocode_all.c").read_text(encoding="utf-8")
+    repair = Reconstructor.for_repair(project, llm=llm)
+    assert repair.full_translate
+
+    def repair_completion(_system, user):
+        assert "Compiler error:" in user
+        assert "static FixtureState state{};" in user
+        return json.dumps({
+            "code": bodies["flight_loop"].replace("return -elapsed;", "return -elapsed * scale;"),
+            "globals": {"scale": "static float scale = 1.0f;"},
+        })
+
+    monkeypatch.setattr(llm, "complete", repair_completion)
+    assert repair.repair_function("flight_loop", "fixture compiler feedback")
+    assert "static float scale = 1.0f;" in result.source_path.read_text(encoding="utf-8")
+
+    # Type-check the merged output with fixture SDK declarations where a compiler is available.
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler:
+        headers = project / "headers"
+        headers.mkdir()
+        (headers / "XPLMPlugin.h").write_text("using XPLMPluginID = int;\n", encoding="utf-8")
+        (headers / "XPLMDataAccess.h").write_text(
+            "using XPLMDataRef = void*;\nXPLMDataRef XPLMFindDataRef(const char*);\n"
+            "void XPLMSetDatai(XPLMDataRef,int);\n", encoding="utf-8",
+        )
+        (headers / "XPLMProcessing.h").write_text(
+            "void XPLMRegisterFlightLoopCallback(float(*)(float,float,int,void*),float,void*);\n",
+            encoding="utf-8",
+        )
+        (headers / "XPLMUtilities.h").write_text("void XPLMDebugString(const char*);\n", encoding="utf-8")
+        compiled = subprocess.run(
+            [compiler, "-std=c++17", "-fsyntax-only", f"-I{headers}", str(result.source_path)],
+            capture_output=True, text=True,
+        )
+        assert compiled.returncode == 0, compiled.stderr
+
+
+def test_full_translation_has_no_implicit_limit(decoded_project):
+    project, _ = decoded_project
+    graph_path = project / "decompiled/callgraph.json"
+    graph = read_json(graph_path)
+    graph["functions"].extend(
+        {"name": f"extra_{index}", "address": hex(0x500000 + index)} for index in range(205)
+    )
+    write_json(graph_path, graph)
+    assert len(Reconstructor(project, full_translate=True).units) == 211
+    assert len(Reconstructor(project, full_translate=True, max_functions=7).units) == 7
+    assert len(Reconstructor(project, include_all=True).units) == 200
+    args = build_parser().parse_args(["run-all", "test.xpl", "--full-translate", "--single-file"])
+    assert args.full_translate and args.single_file and args.max_functions is None
+
+
+def test_full_translation_rejects_stubs_without_replacing_source(decoded_project, monkeypatch):
+    project, bodies = decoded_project
+    source = project / "src/plugin.cpp"
+    source.parent.mkdir()
+    source.write_text("// Previous source\n", encoding="utf-8")
+    llm = LLMClient(LLMConfig(provider="ollama", model="fixture"))
+
+    def complete(_system, user):
+        name = user.splitlines()[0].removeprefix("Function: ")
+        code = (
+            "float flight_loop(float elapsed, float simulator, int counter, void *refcon) { return 0; }"
+            if name == "flight_loop" else bodies[name]
+        )
+        return json.dumps({"code": code})
+
+    monkeypatch.setattr(llm, "complete", complete)
+    with pytest.raises(LLMError, match="flight_loop.*stub"):
+        Reconstructor(project, llm=llm, full_translate=True).reconstruct()
+    assert source.read_text(encoding="utf-8") == "// Previous source\n"
+
+
+def test_dependency_layers_keep_recursive_functions_together():
+    assert list(dependency_layers({
+        "entry": {"first"}, "first": {"second"}, "second": {"first", "leaf"}, "leaf": set(),
+    })) == [["leaf"], ["first", "second"], ["entry"]]
+
+
+def test_pipeline_publishes_full_translation_progress(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from xpl_forge import server
+
+    def reconstruct(project_dir, *, full_translate, single_file, max_functions, translation_progress, **kwargs):
+        assert project_dir == tmp_path
+        assert full_translate and single_file and max_functions is None
+
+        def run():
+            translation_progress(1, 2)
+            return SimpleNamespace(mode="ghidra", manual_review_total=0)
+
+        return SimpleNamespace(reconstruct=run)
+
+    monkeypatch.setattr(server, "Reconstructor", reconstruct)
+    monkeypatch.setattr(server, "_make_llm", lambda settings, require: None)
+    monkeypatch.setattr(server, "load_settings", lambda: {"ghidra_dir": ""})
+    request = server.PipelineRequest(project_dir=str(tmp_path), full_translate=True, single_file=True)
+    state = server.AppState()
+    server._execute_stage(state, "reconstruct", server._dump(request))
+    assert {"type": "translation-progress", "completed": 1, "total": 2} in [
+        event for _, event in state.broker.since(0)
+    ]

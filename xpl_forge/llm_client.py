@@ -197,6 +197,17 @@ class LLMClient:
             text = self._ollama(system, user, max_tokens)
         return strip_code_fences(text)
 
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        """Read one JSON object, and surface incomplete responses as failures."""
+        response = self.complete(system, user)
+        try:
+            value = json.loads(response)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"The provider did not return a complete JSON object: {exc.msg}") from exc
+        if not isinstance(value, dict):
+            raise LLMError("The provider response must be a JSON object.")
+        return value
+
     # -- providers -----------------------------------------------------
 
     def _openai(self, system: str, user: str, max_tokens: int | None) -> str:

@@ -384,6 +384,16 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
     sdk_dir = str(payload.get("sdk_dir") or "").strip() or None
     ghidra_dir = str(payload.get("ghidra_dir") or settings["ghidra_dir"] or "").strip() or None
     progress = lambda message: _log(state, message)
+    full_translate = bool(payload.get("full_translate", False))
+    translation_options = {
+        "include_all": bool(payload.get("include_all", False)),
+        "max_functions": payload.get("max_functions"),
+        "full_translate": full_translate,
+        "single_file": bool(payload.get("single_file", False)),
+        "translation_progress": lambda completed, total: state.broker.publish({
+            "type": "translation-progress", "completed": completed, "total": total,
+        }),
+    }
 
     if stage == "decode":
         if plugin is None:
@@ -409,10 +419,9 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         reconstructor = Reconstructor(
             project,
             sdk_dir=sdk_dir,
-            llm=_make_llm(settings, require=False),
-            include_all=bool(payload.get("include_all", False)),
-            max_functions=int(payload.get("max_functions", 200)),
+            llm=_make_llm(settings, require=full_translate),
             progress=progress,
+            **translation_options,
         )
         result = reconstructor.reconstruct()
         state.last_project = str(project)
@@ -428,7 +437,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         retries = int(payload.get("auto_fix_retries", 3))
         if retries > 0:
             try:
-                reconstructor = Reconstructor(
+                reconstructor = Reconstructor.for_repair(
                     project,
                     sdk_dir=sdk_dir,
                     llm=_make_llm(settings, require=False),
@@ -459,6 +468,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         if plugin is None:
             raise ValueError("plugin_path is required for run-all.")
         target = project or plugin.parent / f"{plugin.stem}-forge"
+        llm = _make_llm(settings, require=full_translate)
         _log(state, f"[1/4] inspect {plugin}")
         inspect_plugin(plugin, target)
         _log(state, f"[2/4] decode {plugin}")
@@ -466,7 +476,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             plugin,
             target,
             ghidra_dir=ghidra_dir,
-            allow_fallback=bool(payload.get("allow_fallback", True)),
+            allow_fallback=bool(payload.get("allow_fallback", True)) and not full_translate,
             timeout=float(payload.get("timeout", 1800.0)),
             progress=progress,
         )
@@ -475,10 +485,9 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         reconstructor = Reconstructor(
             target,
             sdk_dir=sdk_dir,
-            llm=_make_llm(settings, require=False),
-            include_all=bool(payload.get("include_all", False)),
-            max_functions=int(payload.get("max_functions", 200)),
+            llm=llm,
             progress=progress,
+            **translation_options,
         )
         reconstructed = reconstructor.reconstruct()
         _log(
@@ -573,7 +582,9 @@ class PipelineRequest(BaseModel):
     sdk_dir: str | None = None
     auto_fix_retries: int = 3
     include_all: bool = False
-    max_functions: int = 200
+    max_functions: int | None = None
+    full_translate: bool = False
+    single_file: bool = False
     allow_fallback: bool = True
     timeout: float = 1800.0
     build_dir: str | None = None
@@ -818,7 +829,7 @@ def create_app() -> FastAPI:
         settings = load_settings()
         llm = _make_llm(settings, require=True)
         try:
-            reconstructor = Reconstructor(
+            reconstructor = Reconstructor.for_repair(
                 project,
                 llm=llm,
             )

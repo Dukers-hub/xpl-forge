@@ -714,8 +714,9 @@ def inspect_plugin(
             "No XPLM_64/XPWidgets_64 import library was found. Check that the plugin links the X-Plane SDK."
         )
 
-    _per_section, flat = _collect_strings(binary)
+    per_section, flat = _collect_strings(binary)
     string_data = _categorize_strings(flat)
+    string_data["by_section"] = per_section
 
     sections = []
     for section in list(getattr(binary, "sections", []) or []):
@@ -728,8 +729,6 @@ def inspect_plugin(
             }
         )
 
-    # Keep the raw per-section table out of the manifest by default; it can be
-    # large and the classified view is what the pipeline consumes.
     manifest = _build_manifest(
         plugin_path=source.resolve(),
         binary=binary,

@@ -27,9 +27,11 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.decompiler.DecompiledFunction;
 import ghidra.app.script.GhidraScript;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.symbol.ReferenceManager;
+import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolTable;
 
@@ -215,8 +217,28 @@ public class ExtractPlugin extends GhidraScript {
         callgraph.put("edges", edges);
         writeJson(output.resolve("callgraph.json"), callgraph);
 
+        Map<String, String> strings = new LinkedHashMap<>();
+        for (Data item : currentProgram.getListing().getDefinedData(true)) {
+            monitor.checkCancelled();
+            if (item.getValue() instanceof String) {
+                strings.put(hex(item.getAddress().getOffset()), (String) item.getValue());
+            }
+        }
+        Map<String, String> pointers = new LinkedHashMap<>();
+        for (Function function : functions) {
+            ReferenceIterator incoming = references.getReferencesTo(function.getEntryPoint());
+            while (incoming.hasNext()) {
+                monitor.checkCancelled();
+                var reference = incoming.next();
+                if (reference.getReferenceType().isData()
+                        && currentProgram.getListing().getDataContaining(reference.getFromAddress()) != null) {
+                    pointers.put(hex(reference.getFromAddress().getOffset()), function.getName());
+                }
+            }
+        }
         writeJson(output.resolve("symbols.json"), Map.of(
-            "addresses", addresses, "external_functions", externals, "entry_points", entryAddresses
+            "addresses", addresses, "external_functions", externals, "entry_points", entryAddresses,
+            "strings", strings, "function_pointers", pointers
         ));
         log("done: " + records.size() + " functions, " + edges.size() + " edges");
     }

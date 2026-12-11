@@ -214,6 +214,8 @@ td.mono, .mono { font-family: var(--mono); font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px 14px; margin-bottom: 12px; }
 .form-grid label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
 .form-grid input, .form-grid select { width: 100%; }
+.pipeline-options { margin-top: 10px; }
+.pipeline-options label { display: inline-flex; align-items: center; gap: 6px; }
 .tool-install-fields {
   grid-column: 1 / -1;
   display: grid;
