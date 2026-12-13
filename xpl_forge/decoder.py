@@ -12,15 +12,19 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .errors import InvalidBinaryError, ToolNotFoundError
+from .errors import InvalidBinaryError, PipelineCancelledError, ToolNotFoundError
 from .ghidra_setup import find_ghidra
 from .inspector import describe_binary
 from .sdk_reference import REQUIRED_ENTRY_POINTS
 from .util import (
+    CANCEL_MESSAGE,
+    ProcessRegistry,
+    check_cancelled,
     ensure_dir,
     package_resource,
     read_text,
@@ -85,6 +89,8 @@ def decode_plugin(
     allow_fallback: bool = True,
     timeout: float = 1800.0,
     progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
 ) -> DecodeResult:
     """Decompile a plugin into ``<project_dir>/decompiled``.
 
@@ -110,6 +116,8 @@ def decode_plugin(
                 source=source,
                 output_dir=output_dir,
                 timeout=timeout,
+                cancel_event=cancel_event,
+                registry=registry,
             )
             callgraph = _load_callgraph(output_dir)
             if callgraph and callgraph.get("functions"):
@@ -125,7 +133,7 @@ def decode_plugin(
                 return result
             log_tail = _ghidra_log_tail(log_path)
             warnings.append("Ghidra finished but produced no functions.")
-        except (ToolNotFoundError, InvalidBinaryError):
+        except (ToolNotFoundError, InvalidBinaryError, PipelineCancelledError):
             raise
         except Exception as exc:
             warnings.append(f"Ghidra decompilation failed: {exc}")
@@ -143,6 +151,7 @@ def decode_plugin(
             "or omit --no-fallback to use the Capstone assembly fallback." + detail
         )
 
+    check_cancelled(cancel_event)
     notify("falling back to Capstone assembly")
     callgraph = _decode_with_capstone(source, output_dir, info, warnings)
     result = DecodeResult(
@@ -229,7 +238,14 @@ def _copy_ghidra_outputs(staged: Path, output_dir: Path) -> None:
     shutil.copyfile(staged / "callgraph.json", output_dir / "callgraph.json")
 
 
-def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float) -> Path:
+def _run_ghidra(
+    executable: str,
+    source: Path,
+    output_dir: Path,
+    timeout: float,
+    cancel_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
+) -> Path:
     """Run analyzeHeadless and return the log path."""
 
     script = GHIDRA_SCRIPT_DIR / GHIDRA_SCRIPT_NAME
@@ -274,7 +290,13 @@ def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float)
             "-analysisTimeoutPerFile",
             str(int(min(max(timeout, 60), 3600))),
         ]
-        result = run_command(command, cwd=workspace if _WINDOWS else None, timeout=timeout)
+        result = run_command(
+            command,
+            cwd=workspace if _WINDOWS else None,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            registry=registry,
+        )
         log_text = (
             "command: " + " ".join(command) + "\n\n"
             "exit code: " + str(result.returncode) + "\n\n"
@@ -282,6 +304,8 @@ def _run_ghidra(executable: str, source: Path, output_dir: Path, timeout: float)
         )
         write_text(log_path, log_text)
 
+        if result.cancelled:
+            raise PipelineCancelledError(CANCEL_MESSAGE)
         if result.returncode != 0:
             raise ToolNotFoundError(
                 f"Ghidra failed with exit code {result.returncode}. See {log_path}.\n"

@@ -6,12 +6,17 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+from .errors import PipelineCancelledError
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +188,95 @@ def sanitize_identifier(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Cancellation
+# ---------------------------------------------------------------------------
+
+CANCEL_POLL_INTERVAL = 0.2
+CANCEL_MESSAGE = "Pipeline cancelled by user."
+
+
+def check_cancelled(cancel_event: threading.Event | None, message: str = CANCEL_MESSAGE) -> None:
+    """Raise :class:`PipelineCancelledError` when the user stopped the pipeline."""
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise PipelineCancelledError(message)
+
+
+class ProcessRegistry:
+    """Thread-safe registry of child processes that a stop request can kill."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processes: list[subprocess.Popen[Any]] = []
+
+    def add(self, process: subprocess.Popen[Any]) -> None:
+        with self._lock:
+            self._processes.append(process)
+
+    def discard(self, process: subprocess.Popen[Any]) -> None:
+        with self._lock:
+            self._processes = [item for item in self._processes if item is not process]
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return len(self._processes)
+
+    def terminate_all(self) -> int:
+        """Terminate every registered process tree and return how many were live."""
+
+        with self._lock:
+            processes = list(self._processes)
+        killed = 0
+        for process in processes:
+            if process.poll() is None:
+                terminate_process_tree(process)
+                killed += 1
+        return killed
+
+
+def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
+    """Kill ``process`` and its children so Java, Ghidra or CMake do not linger."""
+
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        return
+
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    except OSError:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Subprocesses
 # ---------------------------------------------------------------------------
 
@@ -195,10 +289,11 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.returncode == 0 and not self.timed_out
+        return self.returncode == 0 and not self.timed_out and not self.cancelled
 
     @property
     def output(self) -> str:
@@ -210,11 +305,14 @@ def run_command(
     cwd: str | Path | None = None,
     timeout: float = 600.0,
     env: Mapping[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
 ) -> CommandResult:
     """Run a command without a shell and capture its output.
 
     A timeout returns ``timed_out=True`` instead of raising, so callers can put
-    the failure into a report.
+    the failure into a report. When ``cancel_event`` is set the whole process
+    tree is terminated and ``cancelled=True`` is returned.
     """
 
     merged_env = os.environ.copy()
@@ -244,34 +342,69 @@ def run_command(
         invocation = " ".join(placeholders)
         launch_args = f'cmd.exe /d /v:off /s /c "{invocation}"'
 
-    try:
-        completed = subprocess.run(
-            launch_args,
-            cwd=str(cwd) if cwd is not None else None,
-            env=merged_env,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            creationflags=creationflags,
+    popen_options: dict[str, Any] = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": merged_env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "errors": "replace",
+        "creationflags": creationflags,
+    }
+    if sys.platform != "win32":
+        # A new session lets os.killpg stop CMake and its compiler children.
+        popen_options["start_new_session"] = True
+
+    if cancel_event is not None and cancel_event.is_set():
+        return CommandResult(
+            command=command, returncode=-2, stdout="", stderr=CANCEL_MESSAGE, cancelled=True,
         )
+
+    try:
+        process = subprocess.Popen(launch_args, **popen_options)
     except FileNotFoundError as exc:
         return CommandResult(command=command, returncode=127, stdout="", stderr=str(exc))
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace")
-        stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode(errors="replace")
-        return CommandResult(
-            command=command,
-            returncode=124,
-            stdout=stdout,
-            stderr=(stderr + f"\ncommand timed out after {timeout:g}s").strip(),
-            timed_out=True,
-        )
+    except OSError as exc:
+        return CommandResult(command=command, returncode=126, stdout="", stderr=str(exc))
+
+    if registry is not None:
+        registry.add(process)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=CANCEL_POLL_INTERVAL)
+                break
+            except subprocess.TimeoutExpired:
+                cancelled = cancel_event is not None and cancel_event.is_set()
+                if not cancelled and time.monotonic() < deadline:
+                    continue
+                terminate_process_tree(process)
+                stdout, stderr = process.communicate()
+                if cancelled:
+                    return CommandResult(
+                        command=command,
+                        returncode=process.returncode if process.returncode is not None else -2,
+                        stdout=stdout or "",
+                        stderr=(stderr or "") + "\n" + CANCEL_MESSAGE,
+                        cancelled=True,
+                    )
+                return CommandResult(
+                    command=command,
+                    returncode=124,
+                    stdout=stdout or "",
+                    stderr=((stderr or "") + f"\ncommand timed out after {timeout:g}s").strip(),
+                    timed_out=True,
+                )
+    finally:
+        if registry is not None:
+            registry.discard(process)
+
     return CommandResult(
         command=command,
-        returncode=completed.returncode,
-        stdout=completed.stdout or "",
-        stderr=completed.stderr or "",
+        returncode=process.returncode if process.returncode is not None else -1,
+        stdout=stdout or "",
+        stderr=stderr or "",
     )
 
 

@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import TOOL_NAME, __version__
-from .errors import ProjectLayoutError
+from .errors import PipelineCancelledError, ProjectLayoutError
 from .full_translation import address_number, addressed_strings, dependency_layers
 from .llm_client import LLMClient, LLMError
 from .sdk_reference import (
@@ -468,6 +469,7 @@ class Reconstructor:
         full_translate: bool = False,
         single_file: bool = False,
         translation_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.project_dir = Path(project_dir)
         self.manifest = self._load_manifest()
@@ -492,6 +494,13 @@ class Reconstructor:
         self._load_units()
         self.full_context: dict[str, dict[str, str]] = {}
         self.full_dependencies: dict[str, set[str]] = {}
+        self.cancel_event = cancel_event or threading.Event()
+
+    def _raise_if_cancelled(self) -> None:
+        """Stop between LLM calls so a stop request does not spend more tokens."""
+
+        if self.cancel_event.is_set():
+            raise PipelineCancelledError("Pipeline cancelled by user.")
 
     @classmethod
     def for_repair(cls, project_dir: str | Path, **kwargs: Any) -> Reconstructor:
@@ -881,6 +890,7 @@ class Reconstructor:
     ) -> tuple[str, str, dict[str, dict[str, str]]]:
         system = self._full_system_prompt(self._used_sdk_names(unit.pseudocode))
         for attempt in range(2):
+            self._raise_if_cancelled()
             try:
                 answer = self.llm.complete_json(system, self._full_user_prompt(unit, context, feedback))
                 return self._validate_full_response(unit, context, answer)
@@ -982,6 +992,7 @@ class Reconstructor:
         self.translation_progress(0, len(self.units))
         with ThreadPoolExecutor(max_workers=6) as pool:
             for layer in dependency_layers(self.full_dependencies):
+                self._raise_if_cancelled()
                 snapshot = {field: values.copy() for field, values in self.full_context.items()}
                 pending = [
                     (self.units_by_name[name], pool.submit(self._full_translation, self.units_by_name[name], snapshot))
@@ -989,6 +1000,7 @@ class Reconstructor:
                 ]
                 try:
                     for unit, future in pending:
+                        self._raise_if_cancelled()
                         translation = future.result()
                         try:
                             self._accept_full_translation(unit, translation)
@@ -1272,6 +1284,7 @@ class Reconstructor:
         return True
 
     def _translate_unit(self, unit: FunctionUnit) -> None:
+        self._raise_if_cancelled()
         if self.mode == "assembly":
             self._apply_stub(
                 unit,
@@ -1297,6 +1310,7 @@ class Reconstructor:
                         unit.todo_count = code.count(TODO_MARKER)
                         return
                     unit.notes.append("first LLM attempt rejected: " + "; ".join(problems))
+                    self._raise_if_cancelled()
                     response = self._translate_with_llm(
                         unit, feedback="Validation errors:\n" + "\n".join(problems)
                     )
@@ -1328,6 +1342,7 @@ class Reconstructor:
     def reconstruct(self) -> ReconstructResult:
         """Translate all selected functions and write ``src/plugin.cpp``."""
 
+        self._raise_if_cancelled()
         dependency_order = self._reconstruct_full() if self.full_translate else self._dependency_order()
         ordered = [unit for unit in dependency_order if not unit.is_entry_point] + [
             self._entries[name] for name in REQUIRED_ENTRY_POINTS if name in self._entries
@@ -1336,6 +1351,7 @@ class Reconstructor:
         if not self.full_translate:
             total = len(ordered)
             for index, unit in enumerate(ordered, start=1):
+                self._raise_if_cancelled()
                 self.progress(f"[{index}/{total}] {unit.name} ({'+'.join(unit.callees[:3]) or 'no calls'})")
                 self._translate_unit(unit)
 
@@ -1486,6 +1502,7 @@ class Reconstructor:
         the compiler module reports the failure for manual review.
         """
 
+        self._raise_if_cancelled()
         unit = self.units_by_name.get(function_name)
         if unit is None:
             unit = next((item for item in self.units if item.original_name == function_name), None)
@@ -1676,6 +1693,7 @@ def reconstruct_project(
     *,
     full_translate: bool = False,
     single_file: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> ReconstructResult:
     """Convenience wrapper around :class:`Reconstructor`."""
 
@@ -1688,4 +1706,5 @@ def reconstruct_project(
         progress=progress,
         full_translate=full_translate,
         single_file=single_file,
+        cancel_event=cancel_event,
     ).reconstruct()

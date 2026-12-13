@@ -32,7 +32,7 @@ from . import TOOL_NAME, __version__
 from .compiler import build_project
 from .config import config_path, read_config, update_config
 from .decoder import decode_plugin
-from .errors import LLMError, XplForgeError
+from .errors import LLMError, PipelineCancelledError, XplForgeError
 from .ghidra_setup import detect_java, find_ghidra, install_ghidra_from_url
 from .inspector import inspect_plugin, quick_export_check
 from .llm_client import (
@@ -47,7 +47,7 @@ from .patcher import list_strings, replace_string
 from .reconstructor import Reconstructor
 from .sdk_reference import find_sdk
 from .sdk_setup import install_sdk_from_url
-from .util import ensure_dir, package_resource, read_json, read_text
+from .util import CANCEL_MESSAGE, ProcessRegistry, ensure_dir, package_resource, read_json, read_text
 
 STATIC_DIR = package_resource("static")
 STAGES = ("decode", "reconstruct", "build", "run-all")
@@ -343,6 +343,9 @@ class AppState:
     broker: LogBroker = field(default_factory=LogBroker)
     lock: threading.Lock = field(default_factory=threading.Lock)
     job: JobState | None = None
+    job_thread: threading.Thread | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    processes: ProcessRegistry = field(default_factory=ProcessRegistry)
     last_plugin: str = ""
     last_project: str = ""
 
@@ -376,6 +379,8 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         install(payload.get("url"), progress_cb=lambda message: _log(state, message))
         return
 
+    cancel_event = state.cancel_event
+    registry = state.processes
     settings = load_settings()
     plugin_text = str(payload.get("plugin_path") or state.last_plugin or "").strip()
     project_text = str(payload.get("project_dir") or state.last_project or "").strip()
@@ -406,6 +411,8 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             allow_fallback=bool(payload.get("allow_fallback", True)),
             timeout=float(payload.get("timeout", 1800.0)),
             progress=progress,
+            cancel_event=cancel_event,
+            registry=registry,
         )
         state.last_plugin = str(plugin)
         state.last_project = str(target)
@@ -421,6 +428,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             sdk_dir=sdk_dir,
             llm=_make_llm(settings, require=full_translate),
             progress=progress,
+            cancel_event=cancel_event,
             **translation_options,
         )
         result = reconstructor.reconstruct()
@@ -442,6 +450,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
                     sdk_dir=sdk_dir,
                     llm=_make_llm(settings, require=False),
                     progress=progress,
+                    cancel_event=cancel_event,
                 )
                 if reconstructor.llm.available:
                     repair = reconstructor.repair_function
@@ -457,6 +466,8 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             generator=payload.get("generator") or None,
             repair_handler=repair,
             progress=progress,
+            cancel_event=cancel_event,
+            registry=registry,
         )
         state.last_project = str(project)
         _log(state, f"build {report.status}: {report.message}")
@@ -479,6 +490,8 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             allow_fallback=bool(payload.get("allow_fallback", True)) and not full_translate,
             timeout=float(payload.get("timeout", 1800.0)),
             progress=progress,
+            cancel_event=cancel_event,
+            registry=registry,
         )
         _log(state, f"decode complete: {decoded.mode}, {decoded.function_count} function(s)")
         _log(state, "[3/4] reconstruct")
@@ -487,6 +500,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             sdk_dir=sdk_dir,
             llm=llm,
             progress=progress,
+            cancel_event=cancel_event,
             **translation_options,
         )
         reconstructed = reconstructor.reconstruct()
@@ -503,6 +517,8 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
             generator=payload.get("generator") or None,
             repair_handler=reconstructor.repair_function if reconstructor.llm.available else None,
             progress=progress,
+            cancel_event=cancel_event,
+            registry=registry,
         )
         state.last_plugin = str(plugin)
         state.last_project = str(target)
@@ -525,6 +541,9 @@ def _run_job(state: AppState, job: JobState, payload: dict[str, Any]) -> None:
                 _JobWriter(state.broker, "stderr")
             ):
                 _execute_stage(state, job.stage, payload)
+    except PipelineCancelledError:
+        status, error = "cancelled", ""
+        _log(state, CANCEL_MESSAGE)
     except Exception as exc:  # noqa: BLE001 - the message is shown in the UI
         status, error = "failed", str(exc)
         state.broker.publish({"type": "error", "message": error})
@@ -547,6 +566,7 @@ def _start_job(state: AppState, stage: str, payload: dict[str, Any]) -> JobState
     with state.lock:
         if state.job is not None and state.job.status == "running":
             raise HTTPException(409, "A pipeline job or tool installation is already running.")
+        state.cancel_event = threading.Event()
         job = JobState(
             id=uuid.uuid4().hex[:12],
             stage=stage,
@@ -554,12 +574,13 @@ def _start_job(state: AppState, stage: str, payload: dict[str, Any]) -> JobState
             plugin_path=plugin,
         )
         state.job = job
-    thread = threading.Thread(
-        target=_run_job,
-        args=(state, job, payload),
-        daemon=True,
-        name=f"xpl-forge-{stage}",
-    )
+        thread = threading.Thread(
+            target=_run_job,
+            args=(state, job, payload),
+            daemon=True,
+            name=f"xpl-forge-{stage}",
+        )
+        state.job_thread = thread
     thread.start()
     return job
 
@@ -724,6 +745,36 @@ def create_app() -> FastAPI:
             "manifest_path": str(result.manifest_path),
             "project_dir": str(project),
             "warnings": result.warnings,
+        }
+
+    # Registered before /api/pipeline/{stage} so "stop" is not read as a stage.
+    @app.post("/api/pipeline/stop")
+    def api_pipeline_stop() -> dict[str, Any]:
+        """Stop the running stage: set the token, kill child processes, report state."""
+
+        with state.lock:
+            job = state.job
+            thread = state.job_thread
+            if job is None or job.status != "running":
+                return {"stopped": False, "job": job.to_dict() if job else None}
+            state.cancel_event.set()
+            _log(state, "Stop requested. Cancelling the running stage...")
+            state.broker.publish({"type": "job", "status": "stopping", "job": job.to_dict()})
+
+        killed = state.processes.terminate_all()
+        if killed:
+            _log(state, f"Terminated {killed} child process tree(s).")
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
+        with state.lock:
+            current = state.job
+            payload = current.to_dict() if current else None
+        return {
+            "stopped": True,
+            "pending": bool(payload and payload.get("status") == "running"),
+            "killed_processes": killed,
+            "job": payload,
         }
 
     @app.post("/api/pipeline/{stage}")

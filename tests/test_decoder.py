@@ -39,7 +39,7 @@ def test_windows_ghidra_stages_paths(tmp_path, monkeypatch, folder, filename, un
 
     workspaces = []
 
-    def run_headless(command, *, cwd, timeout):
+    def run_headless(command, *, cwd, timeout, **kwargs):
         workspaces.append(cwd)
         expected_root = profile / ".xpl-forge" / "tmp" if unsafe_temp else temp_root
         assert cwd.parent == expected_root

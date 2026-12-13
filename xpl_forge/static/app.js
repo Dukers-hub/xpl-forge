@@ -389,6 +389,7 @@
     $("#clear-log").addEventListener("click", () => {
       $("#log-output").replaceChildren();
     });
+    $("#stop-pipeline").addEventListener("click", () => stopPipeline());
     $("#refresh-report").addEventListener("click", () => loadBuildReport().catch((error) => toast(error.message, "error")));
     $$("[data-install-tool]").forEach((button) => {
       button.addEventListener("click", () => startToolInstall(button.dataset.installTool));
@@ -436,7 +437,8 @@
 
   async function startToolInstall(tool) {
     const url = $(`#${tool}-install-url`).value.trim();
-    setStageBusy(true);
+    // Tool installs cannot be cancelled from the UI.
+    setStageBusy(true, false);
     updateJobState("running", "");
     try {
       await api(`/api/${tool}/install`, { method: "POST", body: url ? { url } : {} });
@@ -519,10 +521,44 @@
     }
   }
 
-  function setStageBusy(busy) {
+  function setStageBusy(busy, stoppable = true) {
     $$("[data-stage], [data-install-tool]").forEach((button) => {
       button.disabled = busy;
     });
+    const stop = $("#stop-pipeline");
+    if (stop) {
+      stop.disabled = !busy || !stoppable;
+      if (!busy) stop.textContent = "Stop";
+    }
+  }
+
+  async function stopPipeline() {
+    const button = $("#stop-pipeline");
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.textContent = "Stopping...";
+    appendLog("Stopping the pipeline...", "stderr");
+    try {
+      const data = await api("/api/pipeline/stop", { method: "POST", body: {} });
+      if (!data.stopped) {
+        button.textContent = "Stop";
+        setStageBusy(false);
+        toast("No pipeline stage is running.");
+        return;
+      }
+      const status = (data.job && data.job.status) || "";
+      if (status === "cancelled" || status === "failed") {
+        setStageBusy(false);
+        updateJobState(status, "");
+        toast("Pipeline stopped.");
+        return;
+      }
+      toast("Stop requested. The stage is shutting down.");
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = "Stop";
+      toast(error.message, "error");
+    }
   }
 
   function updateJobState(status, error) {
@@ -566,6 +602,11 @@
       const job = event.job || state.job;
       state.job = job;
       const status = (job && job.status) || event.status || "running";
+      if (status === "stopping") {
+        setStageBusy(true);
+        updateJobState("stopping", "");
+        return;
+      }
       if (status === "running" || status === "started") {
         if (event.status === "started") $("#translation-progress").hidden = true;
         setStageBusy(true);
@@ -574,6 +615,10 @@
       }
       setStageBusy(false);
       updateJobState(status, (job && job.error) || "");
+      if (status === "cancelled") {
+        toast("Pipeline stopped.");
+        return;
+      }
       if (status === "success") {
         if (job?.stage === "ghidra-install" || job?.stage === "sdk-install") {
           const tool = job.stage === "ghidra-install" ? "ghidra" : "sdk";

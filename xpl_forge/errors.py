@@ -37,3 +37,10 @@ class CompileError(XplForgeError):
 
 class PatchError(XplForgeError):
     """A binary patch is unsafe or invalid."""
+
+
+class PipelineCancelledError(XplForgeError):
+    """The user stopped the running pipeline stage."""
+
+    def __init__(self, message: str = "Pipeline cancelled by user.") -> None:
+        super().__init__(message)

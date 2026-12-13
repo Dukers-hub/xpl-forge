@@ -132,6 +132,9 @@ input::placeholder { color: #5d7288; }
 .btn.primary { background: var(--accent-dim); border-color: #2c9472; color: #eafff7; }
 .btn.primary:hover { background: #248267; }
 .btn.small { padding: 5px 9px; font-size: 12px; }
+.btn.danger { background: #7f1d1d; border-color: #b91c1c; color: #ffe9e9; }
+.btn.danger:hover:not(:disabled) { background: #961f1f; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .button-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 main { flex: 1; overflow: hidden; position: relative; }
@@ -246,6 +249,7 @@ td.mono, .mono { font-family: var(--mono); font-size: 12px; }
 .job-state.running { color: var(--amber); }
 .job-state.success { color: var(--accent); }
 .job-state.failed { color: var(--red); }
+.job-state.cancelled { color: var(--red); }
 .job-state.failed, .toast.error {
   max-height: 40vh;
   overflow-y: auto;

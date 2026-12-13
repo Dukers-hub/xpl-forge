@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from xpl_forge.config import read_config, update_config  # noqa: E402
+from xpl_forge.errors import PipelineCancelledError  # noqa: E402
 from xpl_forge.server import _make_llm, create_app, load_settings  # noqa: E402
 
 
@@ -246,3 +250,58 @@ def test_health(client):
     response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_pipeline_stop_cancels_running_job(client, tmp_path, monkeypatch):
+    import xpl_forge.server as server
+
+    started = threading.Event()
+
+    def fake_decode(plugin, project, **kwargs):
+        started.set()
+        cancel_event = kwargs.get("cancel_event")
+        assert cancel_event is not None, "decode_plugin must receive cancel_event"
+        for _ in range(500):
+            if cancel_event.is_set():
+                raise PipelineCancelledError("Pipeline cancelled by user.")
+            time.sleep(0.02)
+        raise AssertionError("cancel_event was not set by /api/pipeline/stop")
+
+    monkeypatch.setattr(server, "decode_plugin", fake_decode)
+    forge = client.app.state.forge
+    request = {
+        "plugin_path": str(tmp_path / "fake.xpl"),
+        "project_dir": str(tmp_path / "stop-project"),
+    }
+    response = client.post("/api/pipeline/decode", json=request)
+    assert response.status_code == 200, response.text
+    assert started.wait(5)
+
+    stop = client.post("/api/pipeline/stop")
+    assert stop.status_code == 200, stop.text
+    body = stop.json()
+    assert body["stopped"] is True
+    assert body["job"]["status"] == "cancelled"
+    assert body["job"]["error"] == ""
+    assert forge.cancel_event.is_set()
+    assert forge.processes.count == 0
+    assert client.get("/api/pipeline/status").json()["job"]["status"] == "cancelled"
+
+    # The next run must start with a fresh token.
+    monkeypatch.setattr(
+        server,
+        "decode_plugin",
+        lambda *args, **kwargs: SimpleNamespace(mode="ghidra", function_count=1),
+    )
+    again = client.post("/api/pipeline/decode", json=request)
+    assert again.status_code == 200, again.text
+    assert not forge.cancel_event.is_set()
+    for _ in range(250):
+        if client.get("/api/pipeline/status").json()["job"]["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert client.get("/api/pipeline/status").json()["job"]["status"] == "success"
+
+    idle = client.post("/api/pipeline/stop")
+    assert idle.status_code == 200, idle.text
+    assert idle.json()["stopped"] is False

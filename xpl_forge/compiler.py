@@ -14,15 +14,19 @@ import os
 import re
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import TOOL_NAME, __version__
-from .errors import SDKNotFoundError, ToolNotFoundError
+from .errors import PipelineCancelledError, SDKNotFoundError, ToolNotFoundError
 from .inspector import quick_export_check
 from .sdk_reference import find_sdk_include_dirs, resolve_sdk_dir
 from .util import (
+    CANCEL_MESSAGE,
+    ProcessRegistry,
+    check_cancelled,
     ensure_dir,
     human_size,
     package_resource,
@@ -409,12 +413,16 @@ class Compiler:
         build_dir: str | Path | None = None,
         generator: str | None = None,
         progress: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        registry: ProcessRegistry | None = None,
     ) -> None:
         self.project_dir = Path(project_dir)
         self.sdk_dir = resolve_sdk_dir(sdk_dir)
         self.build_dir = Path(build_dir) if build_dir else self.project_dir / "build"
         self.generator = generator
         self.progress = progress or (lambda _message: None)
+        self.cancel_event = cancel_event or threading.Event()
+        self.registry = registry
         self.cmake = which_first(
             [os.environ.get("CMAKE_EXE", ""), "cmake", "cmake.exe"]
         )
@@ -475,6 +483,7 @@ class Compiler:
 
         last_result = None
         for generator, slug in self._generator_candidates():
+            check_cancelled(self.cancel_event)
             build_dir = self.build_dir / slug
             ensure_dir(build_dir)
             command = [
@@ -489,7 +498,11 @@ class Compiler:
             if generator:
                 command.extend(["-G", generator])
             self.progress(f"configure ({generator or 'default generator'})")
-            result = run_command(command, timeout=600)
+            result = run_command(
+                command, timeout=600, cancel_event=self.cancel_event, registry=self.registry,
+            )
+            if result.cancelled:
+                raise PipelineCancelledError(CANCEL_MESSAGE)
             self.configure_log = result.output
             last_result = result
             if result.ok:
@@ -516,6 +529,7 @@ class Compiler:
         wrote a corrected function.
         """
 
+        check_cancelled(self.cancel_event)
         self._require_tools()
         report = BuildReport(
             project_dir=self.project_dir,
@@ -549,6 +563,7 @@ class Compiler:
         retries = max(0, auto_fix_retries)
 
         for attempt in range(retries + 1):
+            check_cancelled(self.cancel_event)
             attempts += 1
             self.progress(f"build attempt {attempts}/{retries + 1}")
             assert self.cmake is not None
@@ -562,7 +577,11 @@ class Compiler:
                     "--parallel",
                 ],
                 timeout=1800,
+                cancel_event=self.cancel_event,
+                registry=self.registry,
             )
+            if result.cancelled:
+                raise PipelineCancelledError(CANCEL_MESSAGE)
             self.build_log = result.output
             last_output = result.output
             report.build_log = result.output
@@ -586,11 +605,14 @@ class Compiler:
 
             repaired_any = False
             for name, messages in by_function.items():
+                check_cancelled(self.cancel_event)
                 self.progress(f"asking the rewriter to repair {name}")
                 try:
                     if repair_handler(name, "\n".join(messages)):
                         report.repaired.append(name)
                         repaired_any = True
+                except PipelineCancelledError:
+                    raise
                 except Exception as exc:  # keep building even if one repair fails
                     self.warnings.append(f"repair of {name} failed: {exc}")
             if not repaired_any:
@@ -738,9 +760,12 @@ def build_project(
     generator: str | None = None,
     repair_handler: Callable[[str, str], bool] | None = None,
     progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
 ) -> BuildReport:
     """Scaffold (if needed), build and verify a project."""
 
+    check_cancelled(cancel_event)
     scaffold_project(project_dir, sdk_dir)
     compiler = Compiler(
         project_dir=project_dir,
@@ -748,5 +773,7 @@ def build_project(
         build_dir=build_dir,
         generator=generator,
         progress=progress,
+        cancel_event=cancel_event,
+        registry=registry,
     )
     return compiler.verify(auto_fix_retries=auto_fix_retries, repair_handler=repair_handler)
