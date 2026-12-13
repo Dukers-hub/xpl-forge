@@ -200,6 +200,8 @@ main { flex: 1; overflow: hidden; position: relative; }
 .badge.missing::before { background: var(--red); }
 .badge.warning { color: var(--amber); text-decoration: none; }
 .badge.warning::before { background: var(--amber); }
+.badge.estimate { border-color: #2f5f8a; color: #cfe6ff; }
+.badge.estimate::before { display: none; }
 .badge[hidden] { display: none; }
 
 .table-wrap { overflow: auto; border: 1px solid var(--line-soft); border-radius: 8px; }
@@ -219,6 +221,7 @@ td.mono, .mono { font-family: var(--mono); font-size: 12px; }
 .form-grid input, .form-grid select { width: 100%; }
 .pipeline-options { margin-top: 10px; }
 .pipeline-options label { display: inline-flex; align-items: center; gap: 6px; }
+.advanced-options { border-top: 1px solid var(--line-soft); padding-top: 10px; }
 .tool-install-fields {
   grid-column: 1 / -1;
   display: grid;

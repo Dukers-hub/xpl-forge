@@ -18,6 +18,14 @@
   };
 
   let toastTimer = null;
+  let estimateTimer = null;
+
+  function scheduleEstimate() {
+    clearTimeout(estimateTimer);
+    estimateTimer = setTimeout(() => {
+      refreshEstimate().catch(() => {});
+    }, 400);
+  }
 
   document.addEventListener("DOMContentLoaded", init);
 
@@ -31,6 +39,7 @@
     bindPatcher();
     connectLogs();
     loadSettings().catch(() => {});
+    if (state.projectDir) refreshEstimate().catch(() => {});
   }
 
   // -----------------------------------------------------------------------
@@ -176,6 +185,7 @@
       state.projectDir = event.target.value;
       localStorage.setItem("xpl-forge.project", state.projectDir);
       updateWorkspaceNote();
+      scheduleEstimate();
     });
     $("#pick-plugin").addEventListener("click", pickPlugin);
     $("#pick-project").addEventListener("click", pickProject);
@@ -255,6 +265,7 @@
       setPluginPath(data.manifest.plugin.path);
       setProjectDir(data.project_dir);
       renderInspector(data.manifest);
+      refreshEstimate().catch(() => {});
       toast("Inspection complete.");
     } catch (error) {
       toast(error.message, "error");
@@ -390,6 +401,16 @@
       $("#log-output").replaceChildren();
     });
     $("#stop-pipeline").addEventListener("click", () => stopPipeline());
+    $("#test-load").addEventListener("click", () => testLoadPlugin());
+    $("#estimate-refresh").addEventListener("click", () => {
+      refreshEstimate().catch((error) => toast(error.message, "error"));
+    });
+    $("#filter-libraries").addEventListener("change", () => {
+      refreshEstimate().catch(() => {});
+    });
+    $("#full-translate").addEventListener("change", () => {
+      refreshEstimate().catch(() => {});
+    });
     $("#refresh-report").addEventListener("click", () => loadBuildReport().catch((error) => toast(error.message, "error")));
     $$("[data-install-tool]").forEach((button) => {
       button.addEventListener("click", () => startToolInstall(button.dataset.installTool));
@@ -505,6 +526,7 @@
         auto_fix_retries: 3,
         full_translate: $("#full-translate").checked,
         single_file: $("#single-file").checked,
+        filter_libraries: $("#filter-libraries").checked,
       };
       if (stage === "reconstruct" || stage === "build") {
         body.project_dir = projectDirForApi();
@@ -515,6 +537,9 @@
       state.job = data.job;
       setStageBusy(true);
       updateJobState("running", "");
+      if (stage === "build" || stage === "run-all") {
+        $("#test-load").dataset.ready = "true";
+      }
       toast(`${stage} started.`);
     } catch (error) {
       toast(error.message, "error");
@@ -525,11 +550,106 @@
     $$("[data-stage], [data-install-tool]").forEach((button) => {
       button.disabled = busy;
     });
+    const test = $("#test-load");
+    if (test) test.disabled = busy || test.dataset.ready !== "true";
     const stop = $("#stop-pipeline");
     if (stop) {
       stop.disabled = !busy || !stoppable;
       if (!busy) stop.textContent = "Stop";
     }
+  }
+
+  async function refreshEstimate() {
+    const badge = $("#estimate-badge");
+    const detail = $("#estimate-detail");
+    const project = state.projectDir.trim();
+    if (!project) {
+      badge.hidden = true;
+      detail.textContent = "Pick a decoded project to see function counts, tokens and cost.";
+      return;
+    }
+    const body = {
+      project_dir: project,
+      full_translate: $("#full-translate").checked,
+      filter_libraries: $("#filter-libraries").checked,
+    };
+    try {
+      const data = await api("/api/reconstruct/estimate", { method: "POST", body });
+      renderEstimate(data);
+    } catch (error) {
+      badge.hidden = true;
+      detail.textContent = error.message;
+    }
+  }
+
+  function formatNumber(value) {
+    return Number(value || 0).toLocaleString();
+  }
+
+  function formatUsd(value, known) {
+    if (known === false) return "cost unknown";
+    const amount = Number(value || 0);
+    if (!amount) return "$0.00 (local)";
+    return amount < 0.01 ? `$${amount.toFixed(4)}` : `$${amount.toFixed(2)}`;
+  }
+
+  function renderEstimate(data) {
+    const badge = $("#estimate-badge");
+    badge.textContent =
+      `${formatNumber(data.core_functions)} functions · ` +
+      `~${formatNumber(data.estimated_input_tokens)} in / ${formatNumber(data.estimated_output_tokens)} out tokens · ` +
+      formatUsd(data.estimated_cost_usd, data.pricing_known);
+    badge.hidden = false;
+    const pricing = data.pricing_known ? "" : " Price for this model is unknown; the cost shows 0.";
+    $("#estimate-detail").textContent =
+      `${formatNumber(data.total_functions)} total, ${formatNumber(data.pruned_functions)} library/CRT pruned, ` +
+      `${formatNumber(data.cached_functions)} already translated, ${formatNumber(data.pending_functions)} to translate. ` +
+      `Model: ${data.model || "none"}.${pricing}`;
+  }
+
+  async function testLoadPlugin() {
+    const button = $("#test-load");
+    const panel = $("#test-load-panel");
+    const stateBadge = $("#test-load-state");
+    button.disabled = true;
+    panel.hidden = false;
+    stateBadge.className = "badge";
+    stateBadge.textContent = "loading";
+    $("#test-load-result").textContent = "Loading the built plugin in a child process...";
+    try {
+      const data = await api("/api/test/load", {
+        method: "POST",
+        body: { project_dir: projectDirForApi() },
+      });
+      stateBadge.className = `badge ${data.ok ? "ok" : "missing"}`;
+      stateBadge.textContent = data.ok ? "load ok" : "load failed";
+      $("#test-load-result").textContent = formatTestLoad(data);
+      toast(data.ok ? "Plugin loaded and started." : "Plugin test load failed.", data.ok ? "info" : "error");
+    } catch (error) {
+      stateBadge.className = "badge missing";
+      stateBadge.textContent = "load failed";
+      $("#test-load-result").textContent = error.message;
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function formatTestLoad(data) {
+    const lines = [
+      `Path: ${data.path || "?"}`,
+      `Loaded: ${data.loaded ? "yes" : "no"}`,
+      `Exports found: ${(data.found_exports || []).join(", ") || "none"}`,
+      `Exports missing: ${(data.missing_exports || []).join(", ") || "none"}`,
+      `Name: ${data.name || "(empty)"}`,
+      `Signature: ${data.signature || "(empty)"}`,
+      `Description: ${data.description || "(empty)"}`,
+      `XPluginStart: ${data.start_result === null || data.start_result === undefined ? "not called" : data.start_result}`,
+      `XPluginEnable: ${data.enable_result === null || data.enable_result === undefined ? "not called" : data.enable_result}`,
+    ];
+    if (data.crash) lines.push("The loader crashed. The plugin needs manual review.");
+    if (data.error) lines.push(`Error: ${data.error}`);
+    return lines.join("\n");
   }
 
   async function stopPipeline() {
@@ -629,8 +749,13 @@
           }).catch((error) => toast(error.message, "error"));
           return;
         }
+        if (job?.stage === "build" || job?.stage === "run-all") {
+          $("#test-load").dataset.ready = "true";
+          setStageBusy(false);
+        }
         toast("Stage finished.");
         loadBuildReport().catch(() => {});
+        refreshEstimate().catch(() => {});
       } else {
         toast((job && job.error) || "Stage failed.", "error");
       }

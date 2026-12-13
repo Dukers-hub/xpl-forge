@@ -75,6 +75,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if sys.stderr is None:
         sys.stderr = sys.stdout
 
+    # The bundled app also runs the plugin test loader as its own child process.
+    incoming = list(sys.argv[1:] if argv is None else argv)
+    if incoming[:1] == ["--xpl-forge-test-load"]:
+        from xpl_forge.tester import main as tester_main
+
+        return tester_main(incoming[1:])
+
     parser = argparse.ArgumentParser(
         prog="xpl-forge-app",
         description="Open the xpl-forge desktop application.",

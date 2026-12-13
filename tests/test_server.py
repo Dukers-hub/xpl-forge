@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -224,6 +225,50 @@ def test_base_url_rejects_misplaced_api_key(client, field):
     assert "http://" in response.json()["detail"]
     assert misplaced not in response.text
     assert "llm_model" not in read_config()
+
+
+def test_reconstruct_estimate(client, tmp_path):
+    project = tmp_path / "estimate-project"
+    (project / "decompiled").mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps({"plugin": {"file_name": "lin.xpl", "platform": "windows"}}), encoding="utf-8"
+    )
+    (project / "decompiled" / "callgraph.json").write_text(
+        json.dumps({
+            "mode": "ghidra",
+            "functions": [
+                {
+                    "name": "XPluginStart", "address": "0x1000", "order": 0,
+                    "signature": "int XPluginStart(char*, char*, char*)",
+                    "pseudocode": "", "is_entry_point": True, "callees": [],
+                },
+                {
+                    "name": "helper", "address": "0x1100", "order": 1,
+                    "signature": "void helper(void)", "pseudocode": "", "callees": [],
+                },
+            ],
+            "edges": [],
+        }),
+        encoding="utf-8",
+    )
+    response = client.post(
+        "/api/reconstruct/estimate",
+        json={"project_dir": str(project), "full_translate": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total_functions"] == 2
+    assert body["core_functions"] >= 5
+    assert body["pending_functions"] == body["core_functions"]
+    assert body["estimated_input_tokens"] > 0
+    assert body["estimated_output_tokens"] > 0
+    assert body["estimated_cost_usd"] >= 0
+    assert "model" in body and "pricing_known" in body
+
+    missing = client.post(
+        "/api/reconstruct/estimate", json={"project_dir": str(tmp_path / "missing")}
+    )
+    assert missing.status_code == 404
 
 
 def test_retry_function_requires_llm(client, tmp_path):

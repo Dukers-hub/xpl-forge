@@ -42,11 +42,14 @@ from .llm_client import (
     PROVIDERS,
     LLMClient,
     LLMConfig,
+    estimate_cost,
+    pricing_for,
 )
 from .patcher import list_strings, replace_string
 from .reconstructor import Reconstructor
 from .sdk_reference import find_sdk
 from .sdk_setup import install_sdk_from_url
+from .tester import test_load_plugin
 from .util import CANCEL_MESSAGE, ProcessRegistry, ensure_dir, package_resource, read_json, read_text
 
 STATIC_DIR = package_resource("static")
@@ -65,6 +68,12 @@ _BASE_URL_LABELS = {
 }
 _KEY_MASK = "sk-..."
 _settings_lock = threading.Lock()
+
+# Rough per-function prompt budget: shared context, SDK prototypes and rules.
+PROMPT_TOKENS_PER_FUNCTION = 1400
+OUTPUT_TOKENS_PER_FUNCTION = 900
+CHARS_PER_TOKEN = 4
+_CACHED_STATUSES = {"translated", "repaired", "heuristic"}
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +219,75 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         settings = load_settings()
         _inject_api_keys(settings)
     return settings
+
+
+def _selected_model(settings: dict[str, Any]) -> tuple[str, str]:
+    provider = str(settings.get("llm_provider") or "none")
+    model = str(settings.get("llm_model") or DEFAULT_MODELS.get(provider, ""))
+    return provider, model
+
+
+def estimate_reconstruction(
+    project_dir: str | Path,
+    *,
+    full_translate: bool = True,
+    filter_libraries: bool = True,
+    max_functions: int | None = None,
+    provider: str = "none",
+    model: str = "",
+) -> dict[str, Any]:
+    """Count functions and estimate tokens and cost before a reconstruction run."""
+
+    project = Path(project_dir)
+    reconstructor = Reconstructor(
+        project,
+        llm=LLMClient(LLMConfig(provider="none")),
+        full_translate=full_translate,
+        filter_libraries=filter_libraries,
+        max_functions=max_functions,
+    )
+    units = reconstructor.units
+    cached = [unit for unit in units if unit.status in _CACHED_STATUSES]
+    pending = [unit for unit in units if unit.status == "pending"]
+    input_tokens = sum(
+        len(unit.pseudocode) // CHARS_PER_TOKEN + PROMPT_TOKENS_PER_FUNCTION
+        for unit in pending
+    )
+    output_tokens = len(pending) * OUTPUT_TOKENS_PER_FUNCTION
+    total = len(reconstructor.callgraph.get("functions", []))
+    return {
+        "project_dir": str(project),
+        "provider": provider,
+        "model": model,
+        "pricing_known": pricing_for(provider, model) is not None,
+        "full_translate": full_translate,
+        "filter_libraries": filter_libraries,
+        "total_functions": total,
+        "core_functions": len(units),
+        "pruned_functions": reconstructor.pruned_count,
+        "cached_functions": len(cached),
+        "pending_functions": len(pending),
+        "estimated_input_tokens": input_tokens,
+        "estimated_output_tokens": output_tokens,
+        "estimated_cost_usd": estimate_cost(provider, model, input_tokens, output_tokens),
+        "warnings": reconstructor.warnings,
+    }
+
+
+def _newest_artifact(project: Path) -> Path | None:
+    build_dir = project / "build"
+    if not build_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    for path in build_dir.rglob("*.xpl"):
+        try:
+            if path.is_file():
+                candidates.append(path)
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item.stat().st_mtime)
 
 
 def _settings_response(settings: dict[str, Any]) -> dict[str, Any]:
@@ -394,6 +472,7 @@ def _execute_stage(state: AppState, stage: str, payload: dict[str, Any]) -> None
         "include_all": bool(payload.get("include_all", False)),
         "max_functions": payload.get("max_functions"),
         "full_translate": full_translate,
+        "filter_libraries": bool(payload.get("filter_libraries", True)),
         "single_file": bool(payload.get("single_file", False)),
         "translation_progress": lambda completed, total: state.broker.publish({
             "type": "translation-progress", "completed": completed, "total": total,
@@ -606,6 +685,7 @@ class PipelineRequest(BaseModel):
     max_functions: int | None = None
     full_translate: bool = False
     single_file: bool = False
+    filter_libraries: bool = True
     allow_fallback: bool = True
     timeout: float = 1800.0
     build_dir: str | None = None
@@ -616,6 +696,18 @@ class RetryFunctionRequest(BaseModel):
     project_dir: str
     function: str
     instructions: str = ""
+
+
+class EstimateRequest(BaseModel):
+    project_dir: str
+    full_translate: bool = True
+    filter_libraries: bool = True
+    max_functions: int | None = None
+
+
+class TestLoadRequest(BaseModel):
+    path: str | None = None
+    project_dir: str | None = None
 
 
 class PatchReplacement(BaseModel):
@@ -902,6 +994,43 @@ def create_app() -> FastAPI:
             "plugin_cpp": _safe_read(project / "src" / "plugin.cpp"),
             "reconstruction_report": _safe_json(project / "reconstruction_report.json"),
         }
+
+    @app.post("/api/reconstruct/estimate")
+    def api_estimate(payload: EstimateRequest) -> dict[str, Any]:
+        project = Path(payload.project_dir).expanduser()
+        if not project.is_dir():
+            raise HTTPException(404, f"Project directory not found: {project}")
+        provider, model = _selected_model(load_settings())
+        try:
+            return estimate_reconstruction(
+                project,
+                full_translate=payload.full_translate,
+                filter_libraries=payload.filter_libraries,
+                max_functions=payload.max_functions,
+                provider=provider,
+                model=model,
+            )
+        except XplForgeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/test/load")
+    def api_test_load(payload: TestLoadRequest) -> dict[str, Any]:
+        path_text = (payload.path or "").strip()
+        project_text = (payload.project_dir or "").strip() or state.last_project
+        if not path_text:
+            if not project_text:
+                raise HTTPException(400, "Provide path or project_dir.")
+            artifact = _newest_artifact(Path(project_text).expanduser())
+            if artifact is None:
+                raise HTTPException(404, "No built .xpl was found. Run Build first.")
+            path_text = str(artifact)
+        plugin = Path(path_text).expanduser()
+        if not plugin.is_file():
+            raise HTTPException(404, f"Plugin not found: {plugin}")
+        result = test_load_plugin(plugin)
+        verdict = "loaded" if result.get("ok") else (result.get("error") or "failed")
+        _log(state, f"test load {plugin.name}: {verdict}")
+        return result
 
     @app.get("/api/patch/strings")
     def api_patch_strings(

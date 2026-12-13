@@ -94,7 +94,10 @@ if(NOT PLUGIN_SOURCES)
 endif()
 
 add_library(xplforge_plugin SHARED ${PLUGIN_SOURCES})
-target_include_directories(xplforge_plugin PRIVATE "${XPLM_INCLUDE_DIR}")
+# src/ghidra_compat.h sits next to plugin.cpp; keep the path explicit.
+target_include_directories(xplforge_plugin PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${XPLM_INCLUDE_DIR}")
 if(XPWIDGETS_INCLUDE_DIR)
   target_include_directories(xplforge_plugin PRIVATE "${XPWIDGETS_INCLUDE_DIR}")
 endif()

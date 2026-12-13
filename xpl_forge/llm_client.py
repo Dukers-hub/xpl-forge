@@ -53,6 +53,43 @@ DEFAULT_BASE_URLS = {
 # Local models can take a long time on CPU, so Ollama gets a longer default.
 DEFAULT_TIMEOUTS = {"openai": 180.0, "anthropic": 180.0, "ollama": 600.0}
 
+#: USD per one million tokens, ``(input, output)``. Local models are free.
+MODEL_PRICING: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "o4-mini": (1.10, 4.40),
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "claude-3-5-sonnet-latest": (3.00, 15.00),
+    "claude-sonnet-4-5": (3.00, 15.00),
+    "claude-opus-4-1": (15.00, 75.00),
+}
+
+
+def pricing_for(provider: str, model: str) -> tuple[float, float] | None:
+    """Return ``(input, output)`` USD per million tokens, or ``None``."""
+
+    if provider not in {"openai", "anthropic"}:
+        return (0.0, 0.0)
+    name = (model or "").strip()
+    if name in MODEL_PRICING:
+        return MODEL_PRICING[name]
+    for key, price in MODEL_PRICING.items():
+        if name.startswith(key):
+            return price
+    return None
+
+
+def estimate_cost(provider: str, model: str, input_tokens: int, output_tokens: int) -> float:
+    """Estimate the USD cost of one reconstruction run."""
+
+    price = pricing_for(provider, model)
+    if not price:
+        return 0.0
+    dollars = (input_tokens * price[0] + output_tokens * price[1]) / 1_000_000
+    return round(dollars, 4)
+
 _FENCED_BLOCK_RE = re.compile(
     r"```[ \t]*(?P<language>[A-Za-z0-9_+.#-]*)[ \t]*\r?\n(?P<code>.*?)\r?\n[ \t]*```",
     re.DOTALL,

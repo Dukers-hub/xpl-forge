@@ -102,7 +102,19 @@
           <button class="btn" data-stage="build" type="button">Build</button>
           <button class="btn primary" data-stage="run-all" type="button">Run All</button>
           <button class="btn danger" id="stop-pipeline" type="button" disabled>Stop</button>
+          <button class="btn" id="test-load" type="button" disabled>Test Load Plugin</button>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Reconstruction estimate</h2>
+          <div class="button-row">
+            <span class="badge estimate" id="estimate-badge" role="status" hidden></span>
+            <button class="btn small" id="estimate-refresh" type="button">Estimate</button>
+          </div>
+        </div>
+        <p class="muted small" id="estimate-detail">Pick a decoded project to see function counts, tokens and cost.</p>
       </div>
 
       <div class="panel">
@@ -160,6 +172,10 @@
           <label><input id="full-translate" type="checkbox"> Translate entire codebase (no stubs, include callbacks)</label>
           <label><input id="single-file" type="checkbox"> Single-file output</label>
         </div>
+        <div class="button-row pipeline-options advanced-options">
+          <span class="muted small">Advanced:</span>
+          <label><input id="filter-libraries" type="checkbox" checked> Prune library and CRT functions (Smart Rebuild)</label>
+        </div>
       </div>
 
       <div class="panel terminal-panel">
@@ -180,6 +196,14 @@
           <button class="btn small" id="refresh-report" type="button">Refresh</button>
         </div>
         <pre class="report" id="build-report">Run a build to create build_report.md.</pre>
+      </div>
+
+      <div class="panel" id="test-load-panel" hidden>
+        <div class="panel-head">
+          <h2>Plugin test load</h2>
+          <span class="badge" id="test-load-state" role="status"></span>
+        </div>
+        <pre class="report" id="test-load-result"></pre>
       </div>
     </section>
 

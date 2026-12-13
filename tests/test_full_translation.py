@@ -261,6 +261,96 @@ def test_full_translation_rewrites_lock_calls_and_void_dereference(decoded_proje
     assert "#  define UNLOCK() xplforge::unlock_hint()" in source
 
 
+def test_full_translation_prunes_library_functions(decoded_project, monkeypatch):
+    project, bodies = decoded_project
+    graph_path = project / "decompiled/callgraph.json"
+    graph = read_json(graph_path)
+    for record in graph["functions"]:
+        if record["name"] == "flight_loop":
+            record["callees"] = ["_memcpy"]
+    graph["functions"].extend([
+        {
+            "name": "_memcpy", "address": "0x409000", "order": 90,
+            "signature": "void *_memcpy(void *dst, void *src, uint64_t size)",
+            "pseudocode": "pseudocode/_memcpy.c", "callees": [],
+        },
+        {
+            "name": "inflateInit_", "address": "0x409100", "order": 91,
+            "signature": "int inflateInit_(void *strm, char *version, int size)",
+            "pseudocode": "pseudocode/inflateInit_.c", "callees": [],
+        },
+    ])
+    graph["edges"].append({"from": "flight_loop", "to": "_memcpy"})
+    write_json(graph_path, graph)
+    (project / "decompiled/pseudocode/_memcpy.c").write_text(
+        "void *_memcpy(void *dst, void *src, uint64_t size) { return dst; }\n", encoding="utf-8"
+    )
+    (project / "decompiled/pseudocode/inflateInit_.c").write_text(
+        "int inflateInit_(void *strm, char *version, int size) { return 0; }\n", encoding="utf-8"
+    )
+
+    llm = LLMClient(LLMConfig(provider="ollama", model="fixture"))
+    prompted = []
+
+    def complete(_system, user):
+        name = user.splitlines()[0].removeprefix("Function: ")
+        prompted.append(name)
+        code = bodies[name]
+        if name == "XPluginStart":
+            code = code.replace("PTR_DAT_401080", "flight_loop").replace("&DAT_", "DAT_")
+        return json.dumps({"code": code})
+
+    monkeypatch.setattr(llm, "complete", complete)
+    # Six core functions plus one pruned stub that flight_loop still calls.
+    assert len(Reconstructor(project, full_translate=True).units) == 7
+    assert len(Reconstructor(project, full_translate=True, filter_libraries=False).units) == 8
+
+    result = Reconstructor(project, llm=llm, full_translate=True).reconstruct()
+    source = result.source_path.read_text(encoding="utf-8")
+    assert result.counts() == {"translated": 6, "pruned": 1}
+    assert "_memcpy" not in prompted and "inflateInit_" not in prompted
+    assert "// Pruned MSVC CRT function. Kept as a stub." in source
+    assert "inflateInit_" not in source
+    assert "Pruned 2 library/CRT functions; 6 core plugin functions selected" in result.warnings
+
+
+def test_ghidra_compat_header_compiles(tmp_path):
+    from xpl_forge.reconstructor import GHIDRA_COMPAT_HEADER
+
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("a C++ compiler is required")
+    (tmp_path / "ghidra_compat.h").write_text(GHIDRA_COMPAT_HEADER, encoding="utf-8")
+    source = tmp_path / "use_compat.cpp"
+    source.write_text(
+        """
+#include "ghidra_compat.h"
+#include <cstdint>
+
+int use_compat(const std::uint8_t *raw, std::uint32_t a, std::uint32_t b) {
+    LOCK();
+    undefined1 u1 = 1;
+    undefined8 wide = CONCAT44(a, b);
+    const std::uint16_t pair = CONCAT11(a, b);
+    const std::uint32_t triple = CONCAT22(a, b);
+    const std::uint32_t quad = CONCAT13(a, b);
+    wide += SUB41(a, b) + SUB42(a, b) + SUB43(a, b) + SUB44(a, b);
+    wide += SUB81(a, b) + SUB82(a, b) + SUB83(a, b) + SUB84(a, b);
+    wide += ZEXT48(a) + SEXT48(b);
+    const int flags = SBORROW4(b, a) + SCARRY4(a, b) + static_cast<int>(u1) + pair + triple + quad;
+    UNLOCK();
+    return flags + static_cast<int>(wide & 0xff) + (raw ? 0 : 1);
+}
+""",
+        encoding="utf-8",
+    )
+    compiled = subprocess.run(
+        [compiler, "-std=c++17", "-fsyntax-only", f"-I{tmp_path}", str(source)],
+        capture_output=True, text=True,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+
+
 def test_dependency_layers_keep_recursive_functions_together():
     assert list(dependency_layers({
         "entry": {"first"}, "first": {"second"}, "second": {"first", "leaf"}, "leaf": set(),
