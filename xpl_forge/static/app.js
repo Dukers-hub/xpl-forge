@@ -617,7 +617,7 @@
     stateBadge.textContent = "loading";
     $("#test-load-result").textContent = "Loading the built plugin in a child process...";
     try {
-      const data = await api("/api/test/load", {
+      const data = await api("/api/build/smoke-test", {
         method: "POST",
         body: { project_dir: projectDirForApi() },
       });

@@ -49,7 +49,7 @@ from .patcher import list_strings, replace_string
 from .reconstructor import Reconstructor, explain_function
 from .sdk_reference import find_sdk
 from .sdk_setup import install_sdk_from_url
-from .tester import test_load_plugin
+from .tester import smoke_test_plugin
 from .util import CANCEL_MESSAGE, ProcessRegistry, ensure_dir, package_resource, read_json, read_text
 
 STATIC_DIR = package_resource("static")
@@ -1032,6 +1032,7 @@ def create_app() -> FastAPI:
         except XplForgeError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/api/build/smoke-test")
     @app.post("/api/test/load")
     def api_test_load(payload: TestLoadRequest) -> dict[str, Any]:
         path_text = (payload.path or "").strip()
@@ -1046,7 +1047,7 @@ def create_app() -> FastAPI:
         plugin = Path(path_text).expanduser()
         if not plugin.is_file():
             raise HTTPException(404, f"Plugin not found: {plugin}")
-        result = test_load_plugin(plugin)
+        result = smoke_test_plugin(plugin)
         verdict = "loaded" if result.get("ok") else (result.get("error") or "failed")
         _log(state, f"test load {plugin.name}: {verdict}")
         return result

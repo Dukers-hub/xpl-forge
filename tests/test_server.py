@@ -337,6 +337,16 @@ def test_explain_function_offline(client, tmp_path):
     assert unknown.status_code == 400
 
 
+def test_build_smoke_test(client, plugin):
+    response = client.post("/api/build/smoke-test", json={"path": str(plugin)})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True, body
+    assert body["load_status"] == "loaded"
+    assert body["outName"] == "Fake Plugin"
+    assert body["outSig"] == "org.example.fake"
+
+
 def test_retry_function_requires_llm(client, tmp_path):
     project = tmp_path / "retry-project"
     project.mkdir()

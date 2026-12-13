@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from xpl_forge.tester import test_load_plugin as load_plugin
+from xpl_forge.tester import smoke_test_plugin
 
 
 def _build_plugin(tmp_path):
@@ -51,9 +51,9 @@ EXPORT void XPluginReceiveMessage(void *from, int message, void *param) {
     return output
 
 
-def test_test_load_plugin_reports_entry_points(tmp_path):
+def test_smoke_test_plugin_reports_entry_points(tmp_path):
     plugin = _build_plugin(tmp_path)
-    result = load_plugin(plugin)
+    result = smoke_test_plugin(plugin)
     assert result["ok"] is True, result
     assert result["loaded"] is True
     assert result["crash"] is False
@@ -61,12 +61,17 @@ def test_test_load_plugin_reports_entry_points(tmp_path):
     assert result["missing_exports"] == []
     assert result["name"] == "Tester Plugin"
     assert result["signature"] == "org.example.tester"
+    assert result["outName"] == "Tester Plugin"
+    assert result["outSig"] == "org.example.tester"
+    assert result["outDesc"] == "Loaded by the xpl-forge test loader."
+    assert result["load_status"] == "loaded"
     assert result["start_result"] == 1
     assert result["enable_result"] == 1
 
 
-def test_test_load_plugin_reports_missing_file(tmp_path):
-    result = load_plugin(tmp_path / "missing.xpl")
+def test_smoke_test_plugin_reports_missing_file(tmp_path):
+    result = smoke_test_plugin(tmp_path / "missing.xpl")
     assert result["ok"] is False
     assert result["loaded"] is False
+    assert result["load_status"] == "failed"
     assert "not found" in result["error"].lower()

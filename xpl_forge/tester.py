@@ -41,6 +41,7 @@ def _empty_result(path: Path, error: str = "") -> dict[str, Any]:
         "ok": False,
         "loaded": False,
         "crash": False,
+        "load_status": "failed",
         "path": str(path),
         "error": error,
         "found_exports": [],
@@ -48,6 +49,9 @@ def _empty_result(path: Path, error: str = "") -> dict[str, Any]:
         "name": "",
         "signature": "",
         "description": "",
+        "outName": "",
+        "outSig": "",
+        "outDesc": "",
         "start_result": None,
         "enable_result": None,
     }
@@ -117,8 +121,13 @@ def _read_report(report: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def test_load_plugin(xpl_path: str | Path, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
-    """Load ``xpl_path`` in a child process and report the result."""
+def smoke_test_plugin(xpl_path: str | Path, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    """Load ``xpl_path`` in a child process and report the result.
+
+    The 5 ``XPlugin*`` exports are checked, then ``XPluginStart`` and
+    ``XPluginEnable`` run. A crash inside the plugin stays in the child
+    process, so the desktop app keeps running.
+    """
 
     path = Path(xpl_path).expanduser()
     if not path.is_file():
@@ -167,7 +176,15 @@ def test_load_plugin(xpl_path: str | Path, timeout: float = DEFAULT_TIMEOUT) -> 
         and data.get("enable_result") in {1, None}
         and not data.get("error")
     )
+    data["outName"] = str(data.get("name") or "")
+    data["outSig"] = str(data.get("signature") or "")
+    data["outDesc"] = str(data.get("description") or "")
+    data["load_status"] = "loaded" if data["ok"] else "failed"
     return data
+
+
+# Older callers use the previous name.
+test_load_plugin = smoke_test_plugin
 
 
 def main(argv: list[str] | None = None) -> int:

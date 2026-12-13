@@ -102,7 +102,6 @@
           <button class="btn" data-stage="build" type="button">Build</button>
           <button class="btn primary" data-stage="run-all" type="button">Run All</button>
           <button class="btn danger" id="stop-pipeline" type="button" disabled>Stop</button>
-          <button class="btn" id="test-load" type="button" disabled>Test Load Plugin</button>
         </div>
       </div>
 
@@ -193,7 +192,10 @@
       <div class="panel">
         <div class="panel-head">
           <h2>Build report</h2>
-          <button class="btn small" id="refresh-report" type="button">Refresh</button>
+          <div class="button-row">
+            <button class="btn small" id="test-load" type="button" disabled>Test Load Plugin</button>
+            <button class="btn small" id="refresh-report" type="button">Refresh</button>
+          </div>
         </div>
         <pre class="report" id="build-report">Run a build to create build_report.md.</pre>
       </div>
