@@ -36,6 +36,9 @@ from .sdk_reference import (
 from .util import ensure_dir, read_json, read_text, sanitize_identifier, truncate, utc_now_iso, write_json, write_text
 
 TODO_MARKER = "// TODO: MANUAL_REVIEW"
+EMPTY_PSEUDOCODE_REASON = (
+    "empty Ghidra decompilation (likely thunk or non-code block)"
+)
 MAX_PSEUDOCODE_CHARS = 14000
 
 CORE_HEADERS = (
@@ -90,7 +93,23 @@ constexpr uint64_t unresolved_artifact(Args...) {
     return 0;
 }
 
+// Ghidra writes LOCK()/UNLOCK() pseudo-calls around atomic x86 instructions.
+// They are hints, not callable functions, so they become no-ops here unless the
+// translated logic uses std::atomic or Interlocked* operations.
+inline void lock_hint() {}
+inline void unlock_hint() {}
+
 }  // namespace xplforge
+"""
+
+LOCK_FALLBACK_BLOCK = """\
+// Keep Ghidra's atomic pseudo-calls compiling if the rewriter misses one.
+#ifndef LOCK
+#  define LOCK() xplforge::lock_hint()
+#endif
+#ifndef UNLOCK
+#  define UNLOCK() xplforge::unlock_hint()
+#endif
 """
 
 _ARTIFACT_CALLS = {
@@ -116,6 +135,10 @@ _FATAL_HEURISTIC_TOKENS = (
     "__int128",
 )
 _MSVC_TLS_SYMBOLS = {"ThreadLocalStoragePointer", "_tls_index"}
+_C_TYPE_KEYWORDS = {
+    "void", "char", "short", "int", "long", "float", "double", "bool",
+    "signed", "unsigned", "const", "volatile", "struct", "class", "enum",
+}
 _MSVC_CRT_VOID_CALLS = {
     "Init_thread_header",
     "Init_thread_footer",
@@ -307,6 +330,53 @@ def match_brace(text: str, open_index: int) -> int:
                 return index
         index += 1
     return -1
+
+
+def _bare_symbol(name: str) -> str:
+    """Strip thunk/import decorations from a Ghidra symbol name."""
+
+    return name.removeprefix("thunk_").removeprefix("__imp_").split("@", 1)[0].lstrip("_")
+
+
+def _parameter_names(declaration: str) -> list[str] | None:
+    """Return the parameter names of a declaration, or ``None`` if any is unnamed."""
+
+    opening = declaration.find("(")
+    if opening == -1:
+        return None
+    closing = match_brace(declaration, opening)
+    if closing == -1:
+        return None
+    inner = declaration[opening + 1:closing].strip()
+    if inner in {"", "void"}:
+        return []
+    names: list[str] = []
+    for chunk in inner.split(","):
+        part = chunk.strip()
+        if not part or part == "...":
+            return None
+        tokens = re.findall(r"[A-Za-z_]\w*", part)
+        if not tokens or tokens[-1] in _C_TYPE_KEYWORDS:
+            return None
+        if len(tokens) < 2 and not part.endswith("*"):
+            return None
+        names.append(tokens[-1])
+    return names
+
+
+def _returns_void(declaration: str, name: str) -> bool:
+    """True when the declaration before ``name`` ends in ``void``."""
+
+    prefix = declaration[: declaration.find(name)].rstrip()
+    return bool(re.search(r"\bvoid$", prefix))
+
+
+def _sanitize_decompiler_calls(text: str) -> str:
+    """Replace Ghidra atomic pseudo-calls and void dereferences."""
+
+    text = re.sub(r"\bLOCK\s*\(\s*\)", "xplforge::lock_hint()", text)
+    text = re.sub(r"\bUNLOCK\s*\(\s*\)", "xplforge::unlock_hint()", text)
+    return re.sub(r"(\*+\s*\(\s*)void(\s*\*+)", r"\1uint8_t\2", text)
 
 
 def _msvc_crt_name(name: str) -> str:
@@ -849,6 +919,9 @@ class Reconstructor:
             "No stubs, placeholder returns, guessed APIs, unresolved binary addresses, TODO bodies, or omitted logic.",
             "Only use an empty or constant-return body if that is the actual behavior in the input.",
             "Reuse shared declarations and translated signatures exactly. Define each new shared type or variable once.",
+            "Ghidra writes LOCK() and UNLOCK() pseudo-calls around atomic x86 instructions. Translate them into",
+            "std::atomic operations or the matching Interlocked* call; never leave a literal LOCK() or UNLOCK() call.",
+            "Never dereference a void pointer: cast it to a typed pointer first, for example *(uint8_t *)ptr.",
             "Keep shared variable identifiers from the original pseudocode so other functions can reference them.",
             "Skip compiler-managed CRT startup and replace foreign TLS with native C++ storage if the logic requires it.",
             "Use the canonical callback names in the supplied address map. Use resolved string arrays without taking their address.",
@@ -982,16 +1055,34 @@ class Reconstructor:
             raise LLMError("Full translation requires a configured LLM provider.")
         if self.mode == "assembly":
             raise ProjectLayoutError("Full translation requires Ghidra pseudocode. Re-run Decode with Ghidra.")
-        missing = [unit.name for unit in self.units if not unit.pseudocode.strip()]
-        if missing:
-            names = ", ".join(missing[:10])
-            raise ProjectLayoutError(f"Full translation requires pseudocode for all selected functions. Missing: {names}.")
 
         self._prepare_full_context()
-        ordered: list[FunctionUnit] = []
-        self.translation_progress(0, len(self.units))
+        # Ghidra returns no C text for some functions (import thunks, jmp
+        # wrappers, switch tables). Emit a wrapper or a marked stub instead of
+        # aborting the whole run.
+        skipped: set[str] = set()
+        stubbed: list[FunctionUnit] = []
+        for unit in self.units:
+            if unit.pseudocode.strip():
+                continue
+            skipped.add(unit.name)
+            self._stub_empty_pseudocode(unit)
+            if not unit.is_entry_point:
+                stubbed.append(unit)
+        if stubbed:
+            self.warnings.append(
+                f"{len(stubbed)} function(s) had empty Ghidra pseudocode; "
+                "emitted import wrappers or TODO stubs."
+            )
+        graph = {
+            name: {callee for callee in callees if callee in self.full_dependencies and callee not in skipped}
+            for name, callees in self.full_dependencies.items()
+            if name not in skipped
+        }
+        ordered: list[FunctionUnit] = list(stubbed)
+        self.translation_progress(len(ordered), len(self.units))
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for layer in dependency_layers(self.full_dependencies):
+            for layer in dependency_layers(graph):
                 self._raise_if_cancelled()
                 snapshot = {field: values.copy() for field, values in self.full_context.items()}
                 pending = [
@@ -1018,6 +1109,104 @@ class Reconstructor:
                     raise
         return ordered
 
+    # -- functions without pseudocode -----------------------------------
+
+    def _external_names(self) -> set[str]:
+        """Names of imported functions recorded by the Ghidra decoder."""
+
+        try:
+            symbols = read_json(self.decompiled_dir / "symbols.json")
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(symbols, dict):
+            return set()
+        values = symbols.get("external_functions", [])
+        if isinstance(values, dict):
+            values = list(values)
+        names: set[str] = set()
+        for value in values or []:
+            if isinstance(value, dict):
+                value = value.get("name")
+            if isinstance(value, str) and value:
+                names.add(value)
+        return names
+
+    def _import_target(self, unit: FunctionUnit) -> str:
+        """Return the import a thunk-like function forwards to, if any."""
+
+        external = self._external_names()
+        for name in [*unit.callees, unit.original_name]:
+            if not name:
+                continue
+            for form in (name, _bare_symbol(name)):
+                if form in external:
+                    return form
+        return ""
+
+    def _declaration_for(self, unit: FunctionUnit) -> str:
+        """Turn the decoded Ghidra signature into a C++ declaration."""
+
+        decoded = (unit.decoded_signature or "").strip().rstrip(";")
+        if not decoded:
+            return ""
+        decoded = " ".join(normalize_artifacts(decoded)[0].split())
+        if unit.original_name and unit.original_name != unit.name:
+            decoded = re.sub(
+                r"\b" + re.escape(unit.original_name) + r"\s*\(", unit.name + "(", decoded, count=1,
+            )
+        if re.search(r"\b" + re.escape(unit.name) + r"\s*\(", decoded) is None:
+            return ""
+        if not re.match(r"(?:\[\[[^\]]*\]\]\s*)*static\b", decoded):
+            decoded = "[[maybe_unused]] static " + decoded
+        return decoded
+
+    def _external_wrapper(self, unit: FunctionUnit, target: str) -> tuple[str, str] | None:
+        """Return ``(signature, code)`` for a thunk that forwards to an import."""
+
+        declaration = self._declaration_for(unit)
+        prototype = self.sdk_prototypes.get(target) or prototype_for(target) or ""
+        if not declaration or not prototype:
+            return None
+        arguments = _parameter_names(declaration)
+        parameters = _parameter_names(prototype)
+        if arguments is None or parameters is None or len(arguments) != len(parameters):
+            return None
+        call = f"{target}({', '.join(arguments)})"
+        statement = f"    {call};" if _returns_void(declaration, unit.name) else f"    return {call};"
+        code = "\n".join([
+            declaration + " {",
+            f"    // Empty Ghidra decompilation: import thunk forwarding to {target}.",
+            statement,
+            "}",
+        ])
+        return declaration, code
+
+    def _stub_empty_pseudocode(self, unit: FunctionUnit) -> None:
+        """Recover a function that Ghidra could not decompile, or stub it."""
+
+        if self._entry_for(unit):
+            self._apply_stub(unit, EMPTY_PSEUDOCODE_REASON)
+            self.full_context["signatures"][unit.name] = unit.signature
+            return
+        target = self._import_target(unit)
+        wrapper = self._external_wrapper(unit, target) if target else None
+        if wrapper is not None:
+            unit.signature, unit.code = wrapper
+            unit.notes.append(f"empty Ghidra pseudocode; forwarded to import {target}")
+        else:
+            declaration = self._declaration_for(unit)
+            if declaration:
+                unit.signature = declaration
+                unit.code = declaration + "\n" + _runtime_stub(declaration, unit.name, EMPTY_PSEUDOCODE_REASON)
+            else:
+                self._apply_stub(unit, EMPTY_PSEUDOCODE_REASON)
+            unit.notes.append(EMPTY_PSEUDOCODE_REASON)
+            if target:
+                unit.notes.append(f"Ghidra calls external function {target}; add a manual wrapper if required")
+        unit.status = "stub"
+        unit.todo_count = unit.code.count(TODO_MARKER)
+        self.full_context["signatures"][unit.name] = unit.signature
+
     def _used_sdk_names(self, text: str) -> list[str]:
         names = set(re.findall(r"\b(XPLM[A-Za-z0-9_]+|XP[A-Z][A-Za-z0-9_]+)\b", text))
         return sorted(names)
@@ -1037,6 +1226,8 @@ class Reconstructor:
             "- Replace param_1/param_2 with meaningful names when the logic makes it clear.",
             "- Keep all original side effects: DataRef writes, command handling, callbacks, logs.",
             "- Do not invent XPLM calls or globals that are not in the pseudocode.",
+            "- Replace Ghidra LOCK()/UNLOCK() pseudo-calls with std::atomic or Interlocked* operations.",
+            "- Never dereference a void pointer; cast it to a typed pointer first.",
             "- If logic is ambiguous, keep a safe approximation and add a line comment:",
             "  " + TODO_MARKER + ": <reason>",
             "- Do not add #include lines.",
@@ -1117,7 +1308,7 @@ class Reconstructor:
     def _finalize(self, text: str, unit: FunctionUnit) -> tuple[str, str] | None:
         """Return ``(signature, full_code)`` for a candidate function body."""
 
-        cleaned = strip_fences(text)
+        cleaned = _sanitize_decompiler_calls(strip_fences(text))
         cleaned = "\n".join(line for line in cleaned.splitlines() if not line.strip().startswith("#include"))
         block = extract_function_block(cleaned, unit.original_name) or extract_function_block(cleaned, unit.name)
         if block is None:
@@ -1422,6 +1613,7 @@ class Reconstructor:
             "#include <string>",
             "#include <vector>",
             "#include <algorithm>",
+            "#include <atomic>",
             "#if defined(IBM)",
             "#  ifndef NOMINMAX",
             "#    define NOMINMAX",
@@ -1431,7 +1623,7 @@ class Reconstructor:
             "",
         ]
         lines.extend(f'#include "{header}"' for header in headers)
-        lines.extend(["", PLUGIN_API_BLOCK, HELPER_BLOCK, ""])
+        lines.extend(["", PLUGIN_API_BLOCK, HELPER_BLOCK, LOCK_FALLBACK_BLOCK, ""])
         if self.full_translate:
             lines.extend([self._shared_section("types", self.full_context["types"]), ""])
         for unit in ordered:

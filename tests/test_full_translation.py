@@ -191,6 +191,76 @@ def test_full_translation_rejects_stubs_without_replacing_source(decoded_project
     assert source.read_text(encoding="utf-8") == "// Previous source\n"
 
 
+def test_full_translation_handles_functions_without_pseudocode(decoded_project, monkeypatch):
+    project, bodies = decoded_project
+    graph_path = project / "decompiled/callgraph.json"
+    graph = read_json(graph_path)
+    graph["functions"].extend([
+        {
+            "name": "import_thunk", "address": "0x409000", "order": 90,
+            "signature": "int import_thunk(XPLMDataRef inDataRef)", "pseudocode": "",
+            "is_thunk": True, "callees": ["XPLMGetDatai"],
+        },
+        {
+            "name": "empty_block", "address": "0x409100", "order": 91,
+            "signature": "undefined8 empty_block(int param_1)", "pseudocode": "",
+            "callees": [],
+        },
+    ])
+    write_json(graph_path, graph)
+    symbols_path = project / "decompiled/symbols.json"
+    symbols = read_json(symbols_path)
+    symbols["external_functions"] = ["XPLMGetDatai"]
+    write_json(symbols_path, symbols)
+
+    llm = LLMClient(LLMConfig(provider="ollama", model="fixture"))
+    prompted = []
+
+    def complete(_system, user):
+        name = user.splitlines()[0].removeprefix("Function: ")
+        prompted.append(name)
+        code = bodies[name]
+        if name == "XPluginStart":
+            code = code.replace("PTR_DAT_401080", "flight_loop").replace("&DAT_", "DAT_")
+        return json.dumps({"code": code})
+
+    monkeypatch.setattr(llm, "complete", complete)
+    result = Reconstructor(project, llm=llm, full_translate=True).reconstruct()
+    source = result.source_path.read_text(encoding="utf-8")
+    assert result.counts() == {"translated": 6, "stub": 2}
+    assert "import_thunk" not in prompted and "empty_block" not in prompted
+    assert "return XPLMGetDatai(inDataRef);" in source
+    assert "uint64_t empty_block(int param_1)" in source
+    assert "TODO: MANUAL_REVIEW: empty Ghidra decompilation" in source
+
+
+def test_full_translation_rewrites_lock_calls_and_void_dereference(decoded_project, monkeypatch):
+    project, bodies = decoded_project
+    llm = LLMClient(LLMConfig(provider="ollama", model="fixture"))
+
+    def complete(_system, user):
+        name = user.splitlines()[0].removeprefix("Function: ")
+        code = bodies[name]
+        if name == "flight_loop":
+            code = code.replace(
+                "return -elapsed;",
+                "LOCK();\n    *(void *)refcon = 1;\n    UNLOCK();\n    return -elapsed;",
+            )
+        if name == "XPluginStart":
+            code = code.replace("PTR_DAT_401080", "flight_loop").replace("&DAT_", "DAT_")
+        return json.dumps({"code": code})
+
+    monkeypatch.setattr(llm, "complete", complete)
+    result = Reconstructor(project, llm=llm, full_translate=True).reconstruct()
+    source = result.source_path.read_text(encoding="utf-8")
+    assert "xplforge::lock_hint();" in source
+    assert "xplforge::unlock_hint();" in source
+    assert "LOCK();" not in source
+    assert "*(uint8_t *)refcon = 1;" in source
+    assert "#  define LOCK() xplforge::lock_hint()" in source
+    assert "#  define UNLOCK() xplforge::unlock_hint()" in source
+
+
 def test_dependency_layers_keep_recursive_functions_together():
     assert list(dependency_layers({
         "entry": {"first"}, "first": {"second"}, "second": {"first", "leaf"}, "leaf": set(),
