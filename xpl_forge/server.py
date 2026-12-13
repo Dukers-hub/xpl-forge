@@ -34,7 +34,7 @@ from .config import config_path, read_config, update_config
 from .decoder import decode_plugin
 from .errors import LLMError, PipelineCancelledError, XplForgeError
 from .ghidra_setup import detect_java, find_ghidra, install_ghidra_from_url
-from .inspector import inspect_plugin, quick_export_check
+from .inspector import inspect_plugin, parse_binary, quick_export_check
 from .llm_client import (
     DEFAULT_BASE_URLS,
     DEFAULT_MODELS,
@@ -256,6 +256,7 @@ def estimate_reconstruction(
     output_tokens = len(pending) * OUTPUT_TOKENS_PER_FUNCTION
     total = len(reconstructor.callgraph.get("functions", []))
     return {
+        "ready": True,
         "project_dir": str(project),
         "provider": provider,
         "model": model,
@@ -271,6 +272,58 @@ def estimate_reconstruction(
         "estimated_output_tokens": output_tokens,
         "estimated_cost_usd": estimate_cost(provider, model, input_tokens, output_tokens),
         "warnings": reconstructor.warnings,
+    }
+
+
+def _code_section_bytes(plugin: Path) -> int:
+    """Return the byte size of the ``.text`` code section, or 0."""
+
+    try:
+        binary = parse_binary(plugin)
+    except XplForgeError:
+        return 0
+    total = 0
+    for section in getattr(binary, "sections", []) or []:
+        name = str(getattr(section, "name", "") or "")
+        if name in {".text", "__text"} or name.startswith((".text", "__text")):
+            total += int(getattr(section, "size", 0) or 0)
+    return total
+
+
+def _pre_decode_estimate(
+    project: Path, plugin: Path, provider: str, model: str,
+) -> dict[str, Any]:
+    """Estimate function count from the code section before a decode run."""
+
+    size = _code_section_bytes(plugin)
+    # A typical function is 1.6 KB to 3.6 KB of x86-64 code.
+    low = max(1, size // 3600) if size else 0
+    high = max(low, size // 1600) if size else 0
+    if size:
+        size_text = (
+            f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024
+            else f"{max(1, size // 1024)} KB"
+        )
+        message = (
+            f"Not decoded yet (~{size_text} code section — estimated "
+            f"{low:,}–{high:,} functions). Run Inspect + Decode first for an exact "
+            "token & cost breakdown."
+        )
+    else:
+        message = (
+            "Not decoded yet. Run Inspect + Decode first for an exact token & cost "
+            "breakdown."
+        )
+    return {
+        "ready": False,
+        "project_dir": str(project),
+        "plugin_path": str(plugin),
+        "code_section_bytes": size,
+        "estimated_functions_low": low,
+        "estimated_functions_high": high,
+        "provider": provider,
+        "model": model,
+        "message": message,
     }
 
 
@@ -700,6 +753,7 @@ class RetryFunctionRequest(BaseModel):
 
 class EstimateRequest(BaseModel):
     project_dir: str
+    plugin_path: str | None = None
     full_translate: bool = True
     filter_libraries: bool = True
     max_functions: int | None = None
@@ -1006,6 +1060,16 @@ def create_app() -> FastAPI:
         if not project.is_dir():
             raise HTTPException(404, f"Project directory not found: {project}")
         provider, model = _selected_model(load_settings())
+        if not (project / "decompiled" / "callgraph.json").is_file():
+            plugin_text = (payload.plugin_path or state.last_plugin or "").strip()
+            plugin = Path(plugin_text).expanduser() if plugin_text else None
+            if plugin is not None and plugin.is_file():
+                return _pre_decode_estimate(project, plugin, provider, model)
+            raise HTTPException(
+                400,
+                "Not decoded yet. Pick the plugin and run Inspect + Decode first for an exact "
+                "token and cost breakdown.",
+            )
         try:
             return estimate_reconstruction(
                 project,

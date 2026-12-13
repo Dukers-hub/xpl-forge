@@ -405,6 +405,9 @@
     $("#estimate-refresh").addEventListener("click", () => {
       refreshEstimate().catch((error) => toast(error.message, "error"));
     });
+    $("#prepare-estimate").addEventListener("click", () => {
+      prepareAndEstimate().catch((error) => toast(error.message, "error"));
+    });
     $("#filter-libraries").addEventListener("change", () => {
       refreshEstimate().catch(() => {});
     });
@@ -570,6 +573,7 @@
     }
     const body = {
       project_dir: project,
+      plugin_path: state.pluginPath.trim() || undefined,
       full_translate: $("#full-translate").checked,
       filter_libraries: $("#filter-libraries").checked,
     };
@@ -595,6 +599,14 @@
 
   function renderEstimate(data) {
     const badge = $("#estimate-badge");
+    const prepare = $("#prepare-estimate");
+    if (data.ready === false) {
+      badge.hidden = true;
+      prepare.hidden = false;
+      $("#estimate-detail").textContent = data.message || "Decode the plugin first.";
+      return;
+    }
+    prepare.hidden = true;
     badge.textContent =
       `${formatNumber(data.core_functions)} functions · ` +
       `~${formatNumber(data.estimated_input_tokens)} in / ${formatNumber(data.estimated_output_tokens)} out tokens · ` +
@@ -605,6 +617,43 @@
       `${formatNumber(data.total_functions)} total, ${formatNumber(data.pruned_functions)} library/CRT pruned, ` +
       `${formatNumber(data.cached_functions)} already translated, ${formatNumber(data.pending_functions)} to translate. ` +
       `Model: ${data.model || "none"}.${pricing}`;
+  }
+
+  async function prepareAndEstimate() {
+    const button = $("#prepare-estimate");
+    const label = button.textContent;
+    button.disabled = true;
+    try {
+      const plugin = pluginPathForApi();
+      button.textContent = "Inspecting...";
+      const inspected = await api("/api/inspect", {
+        method: "POST",
+        body: { path: plugin, project_dir: state.projectDir.trim() || undefined },
+      });
+      state.manifest = inspected.manifest;
+      setPluginPath(inspected.manifest.plugin.path);
+      setProjectDir(inspected.project_dir);
+      renderInspector(inspected.manifest);
+      button.textContent = "Decoding...";
+      await persistSettings(true).catch(() => {});
+      const data = await api("/api/pipeline/decode", {
+        method: "POST",
+        body: {
+          plugin_path: plugin,
+          project_dir: state.projectDir.trim(),
+          auto_fix_retries: 3,
+        },
+      });
+      state.job = data.job;
+      setStageBusy(true);
+      updateJobState("running", "");
+      toast("Decode started. The estimate updates when it finishes.");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
   }
 
   async function testLoadPlugin() {

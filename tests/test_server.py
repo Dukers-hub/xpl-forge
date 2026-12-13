@@ -263,12 +263,35 @@ def test_reconstruct_estimate(client, tmp_path):
     assert body["estimated_input_tokens"] > 0
     assert body["estimated_output_tokens"] > 0
     assert body["estimated_cost_usd"] >= 0
+    assert body["ready"] is True
     assert "model" in body and "pricing_known" in body
 
     missing = client.post(
         "/api/reconstruct/estimate", json={"project_dir": str(tmp_path / "missing")}
     )
     assert missing.status_code == 404
+
+
+def test_reconstruct_estimate_before_decode(client, plugin, tmp_path):
+    project = tmp_path / "pre-decode-project"
+    project.mkdir()
+    response = client.post(
+        "/api/reconstruct/estimate",
+        json={"project_dir": str(project), "plugin_path": str(plugin)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ready"] is False
+    assert body["code_section_bytes"] > 0
+    assert body["estimated_functions_low"] >= 1
+    assert body["estimated_functions_high"] >= body["estimated_functions_low"]
+    assert "Not decoded yet" in body["message"]
+    assert "Inspect + Decode" in body["message"]
+
+    no_plugin = client.post(
+        "/api/reconstruct/estimate", json={"project_dir": str(project)}
+    )
+    assert no_plugin.status_code == 400
 
 
 def test_explain_function_offline(client, tmp_path):
