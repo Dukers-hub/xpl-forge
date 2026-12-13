@@ -271,6 +271,72 @@ def test_reconstruct_estimate(client, tmp_path):
     assert missing.status_code == 404
 
 
+def test_explain_function_offline(client, tmp_path):
+    project = tmp_path / "explain-project"
+    (project / "decompiled" / "pseudocode").mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps({
+            "plugin": {"file_name": "lin.xpl", "platform": "windows"},
+            "strings": {"datarefs": ["sim/test/switch"], "commands": []},
+        }),
+        encoding="utf-8",
+    )
+    (project / "decompiled" / "callgraph.json").write_text(
+        json.dumps({
+            "mode": "ghidra",
+            "functions": [{
+                "name": "update", "address": "0x1000", "order": 0,
+                "signature": "void update(void)", "pseudocode": "pseudocode/update.c",
+                "callees": [],
+            }],
+            "edges": [],
+        }),
+        encoding="utf-8",
+    )
+    (project / "decompiled" / "pseudocode" / "update.c").write_text(
+        "void update(void) {\n"
+        '    DAT_a = XPLMFindDataRef("sim/test/switch");\n'
+        "    XPLMSetDatai(DAT_a, 1);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (project / "reconstruction_report.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "functions": [{"name": "update", "summary": "Writes the test switch"}],
+        }),
+        encoding="utf-8",
+    )
+
+    request = {"project_dir": str(project), "function_name": "update"}
+    response = client.post("/api/reconstruct/explain-function", json=request)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["cached"] is False
+    assert body["source"] == "offline"
+    assert body["what_it_does"] == "Writes the test switch"
+    assert any("sim/test/switch" in line for line in body["inputs_outputs"])
+    assert body["steps"]
+
+    cached = client.post("/api/reconstruct/explain-function", json=request)
+    assert cached.status_code == 200, cached.text
+    assert cached.json()["cached"] is True
+    assert cached.json()["what_it_does"] == body["what_it_does"]
+    report = json.loads((project / "reconstruction_report.json").read_text(encoding="utf-8"))
+    assert report["explanations"]["update"]["what_it_does"] == "Writes the test switch"
+
+    missing = client.post(
+        "/api/reconstruct/explain-function",
+        json={"project_dir": str(tmp_path / "missing"), "function_name": "update"},
+    )
+    assert missing.status_code == 404
+    unknown = client.post(
+        "/api/reconstruct/explain-function",
+        json={"project_dir": str(project), "function_name": "ghost"},
+    )
+    assert unknown.status_code == 400
+
+
 def test_retry_function_requires_llm(client, tmp_path):
     project = tmp_path / "retry-project"
     project.mkdir()

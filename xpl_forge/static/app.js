@@ -786,6 +786,7 @@
     });
     $("#pseudo-select").addEventListener("change", showPseudocode);
     $("#repair-button").addEventListener("click", repairSelectedFunction);
+    $("#explain-button").addEventListener("click", explainSelectedFunction);
   }
 
   async function loadProjectFiles() {
@@ -836,14 +837,24 @@
     for (const line of lines) {
       const start = line.match(/^\/\/ >>> xpl-forge function: (\S+) @/);
       if (start) {
-        current = { name: start[1], hasTodo: false, lines: [] };
+        current = { name: start[1], hasTodo: false, summary: "", lines: [] };
         functions.push(current);
       }
       if (current) {
         current.lines.push(line);
         if (line.includes("TODO: MANUAL_REVIEW")) current.hasTodo = true;
+        const purpose = line.match(/^\/\/ Purpose:\s*(.+)$/);
+        if (purpose && !current.summary) current.summary = purpose[1].trim();
         if (/^\/\/ <<< xpl-forge function:/.test(line)) current = null;
       }
+    }
+    const report = (state.files && state.files.reconstruction_report) || {};
+    const summaries = {};
+    for (const record of report.functions || []) {
+      if (record && record.name && record.summary) summaries[record.name] = record.summary;
+    }
+    for (const item of functions) {
+      if (!item.summary && summaries[item.name]) item.summary = summaries[item.name];
     }
     return functions;
   }
@@ -861,24 +872,32 @@
       select.append(option);
       state.selectedFunction = null;
       $("#repair-button").disabled = true;
+      $("#explain-button").disabled = true;
+      $("#function-summary").hidden = true;
       $("#code-status").textContent = `${functions.length} function block(s)`;
       return;
     }
     visible.forEach((item) => {
       const option = document.createElement("option");
       option.value = item.name;
-      option.textContent = item.hasTodo ? `${item.name}  [TODO]` : item.name;
+      const label = item.summary ? `${item.name} — ${item.summary}` : item.name;
+      option.textContent = item.hasTodo ? `${label}  [TODO]` : label;
       select.append(option);
     });
     state.selectedFunction = visible[0];
     select.value = visible[0].name;
     $("#repair-button").disabled = false;
+    $("#explain-button").disabled = false;
     $("#code-status").textContent = `${functions.length} function block(s), ${functions.filter((item) => item.hasTodo).length} with TODO`;
     selectFunction(state.selectedFunction);
   }
 
   function selectFunction(fn) {
     if (!fn) return;
+    const summary = $("#function-summary");
+    summary.textContent = fn.summary || "No summary yet. Run Reconstruct to generate one.";
+    summary.hidden = false;
+    $("#explain-panel").hidden = true;
     const callgraph = (state.files && state.files.callgraph) || {};
     const record = (callgraph.functions || []).find((item) => item.name === fn.name) || null;
     const pseudo = (state.files && state.files.pseudocode) || [];
@@ -920,6 +939,63 @@
     } finally {
       button.disabled = false;
     }
+  }
+
+  async function explainSelectedFunction() {
+    const fn = state.selectedFunction;
+    if (!fn) return;
+    const button = $("#explain-button");
+    button.disabled = true;
+    $("#explain-panel").hidden = false;
+    $("#explain-source").textContent = "loading";
+    $("#explain-what").textContent = "Reading the function and building the explanation...";
+    $("#explain-io").replaceChildren();
+    $("#explain-steps").replaceChildren();
+    $("#explain-note").textContent = "";
+    try {
+      const data = await api("/api/reconstruct/explain-function", {
+        method: "POST",
+        body: { project_dir: projectDirForApi(), function_name: fn.name },
+      });
+      renderExplanation(data);
+    } catch (error) {
+      $("#explain-source").textContent = "failed";
+      $("#explain-what").textContent = error.message;
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderExplanation(data) {
+    const source = data.cached
+      ? "cached"
+      : data.source === "llm"
+        ? `${data.provider}:${data.model}`
+        : "offline analysis";
+    $("#explain-source").textContent = source;
+    $("#explain-what").textContent = data.what_it_does || "No overview was produced.";
+    const io = $("#explain-io");
+    io.replaceChildren();
+    for (const line of data.inputs_outputs || []) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      io.append(item);
+    }
+    if (!io.children.length) {
+      const item = document.createElement("li");
+      item.className = "muted";
+      item.textContent = "No inputs or outputs were found.";
+      io.append(item);
+    }
+    const steps = $("#explain-steps");
+    steps.replaceChildren();
+    for (const line of data.steps || []) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      steps.append(item);
+    }
+    $("#explain-note").textContent = data.note || "";
   }
 
   // -----------------------------------------------------------------------

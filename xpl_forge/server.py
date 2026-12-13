@@ -46,7 +46,7 @@ from .llm_client import (
     pricing_for,
 )
 from .patcher import list_strings, replace_string
-from .reconstructor import Reconstructor
+from .reconstructor import Reconstructor, explain_function
 from .sdk_reference import find_sdk
 from .sdk_setup import install_sdk_from_url
 from .tester import test_load_plugin
@@ -705,6 +705,11 @@ class EstimateRequest(BaseModel):
     max_functions: int | None = None
 
 
+class ExplainFunctionRequest(BaseModel):
+    project_dir: str
+    function_name: str
+
+
 class TestLoadRequest(BaseModel):
     path: str | None = None
     project_dir: str | None = None
@@ -1010,6 +1015,20 @@ def create_app() -> FastAPI:
                 provider=provider,
                 model=model,
             )
+        except XplForgeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/reconstruct/explain-function")
+    def api_explain_function(payload: ExplainFunctionRequest) -> dict[str, Any]:
+        project = Path(payload.project_dir).expanduser()
+        if not project.is_dir():
+            raise HTTPException(404, f"Project directory not found: {project}")
+        name = payload.function_name.strip()
+        if not name:
+            raise HTTPException(400, "function_name is required.")
+        llm = _make_llm(load_settings(), require=False)
+        try:
+            return explain_function(project, name, llm=llm)
         except XplForgeError as exc:
             raise HTTPException(400, str(exc)) from exc
 

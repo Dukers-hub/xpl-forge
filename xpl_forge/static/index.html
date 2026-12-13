@@ -219,6 +219,8 @@
         </div>
       </div>
 
+      <div class="function-summary" id="function-summary" hidden></div>
+
       <div class="review-toolbar">
         <label>Function
           <select id="function-select"><option value="">No project loaded</option></select>
@@ -226,7 +228,10 @@
         <label class="grow">Repair instructions
           <input id="repair-instructions" type="text" placeholder="Optional: describe the intended behaviour">
         </label>
-        <button class="btn primary" id="repair-button" type="button" disabled>Repair Function</button>
+        <div class="button-row">
+          <button class="btn primary" id="repair-button" type="button" disabled>Repair Function</button>
+          <button class="btn" id="explain-button" type="button" disabled>Explain Function</button>
+        </div>
       </div>
 
       <div class="split-pane">
@@ -244,6 +249,19 @@
           </div>
           <pre class="code-view" id="plugin-cpp">Load a project to see src/plugin.cpp.</pre>
         </div>
+      </div>
+
+      <div class="panel explanation-card" id="explain-panel" hidden>
+        <div class="panel-head">
+          <h2>Function explanation</h2>
+          <span class="badge" id="explain-source" role="status"></span>
+        </div>
+        <p class="explain-what" id="explain-what"></p>
+        <h3>Inputs &amp; outputs</h3>
+        <ul class="plain-list" id="explain-io"></ul>
+        <h3>Step-by-step logic</h3>
+        <ol class="explain-steps" id="explain-steps"></ol>
+        <p class="muted small" id="explain-note"></p>
       </div>
     </section>
 

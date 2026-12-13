@@ -363,6 +363,7 @@ class FunctionUnit:
     todo_count: int = 0
     notes: list[str] = dataclass_field(default_factory=list)
     signature: str = ""
+    summary: str = ""
     code: str = ""
     decoded_signature: str = ""
 
@@ -376,6 +377,7 @@ class FunctionUnit:
             "status": self.status,
             "todo_count": self.todo_count,
             "signature": self.signature,
+            "summary": self.summary,
             "pseudocode": self.pseudocode_path,
             "callees": self.callees,
             "notes": self.notes,
@@ -404,6 +406,100 @@ class ReconstructResult:
     @property
     def manual_review_total(self) -> int:
         return sum(unit.todo_count for unit in self.units)
+
+
+# ---------------------------------------------------------------------------
+# Plain-English summaries
+# ---------------------------------------------------------------------------
+
+_PURPOSE_RE = re.compile(r"^\s*//\s*Purpose:\s*(.+?)\s*$", re.MULTILINE)
+_ENTRY_POINT_SUMMARIES = {
+    "XPluginStart": "Plugin start entry point",
+    "XPluginStop": "Plugin stop entry point",
+    "XPluginEnable": "Plugin enable entry point",
+    "XPluginDisable": "Plugin disable entry point",
+    "XPluginReceiveMessage": "Message handler entry point",
+}
+#: ``(pattern, clause)`` pairs for the offline summarizer, in reading order.
+_API_SUMMARY_CLAUSES = (
+    (re.compile(r"\bXPLMRegisterFlightLoopCallback\b"), "registers a flight loop callback"),
+    (re.compile(r"\bXPLMUnregisterFlightLoopCallback\b"), "unregisters a flight loop callback"),
+    (re.compile(r"\bXPLMRegisterDrawCallback\b"), "registers a draw callback"),
+    (re.compile(r"\bXPLMRegisterMenuDrawCallback\b"), "registers a menu draw callback"),
+    (re.compile(r"\bXPLMRegisterCommandHandler\b"), "registers a command handler"),
+    (re.compile(r"\bXPLMRegisterHotKey\b"), "registers a hot key"),
+    (re.compile(r"\bXPLMRegisterKeySniffer\b"), "sniffs keyboard events"),
+    (re.compile(r"\bXPLMCreateWindow\w*\b"), "creates a window"),
+    (re.compile(r"\bXPLMDestroyWindow\b"), "destroys its window"),
+    (re.compile(r"\bXPLMCreateMenu\b"), "creates a menu"),
+    (re.compile(r"\bXPLMCreateCommand\b"), "creates a command"),
+    (re.compile(r"\bXPLMFindCommand\b"), "looks up a command"),
+    (re.compile(r"\bXPLMCreateDataRef\b"), "creates a DataRef"),
+    (re.compile(r"\bXPLMGetDat\w+\b"), "reads DataRef values"),
+    (re.compile(r"\bXPLMSetDat\w+\b"), "writes DataRef values"),
+    (re.compile(r"\bXPLMDrawString\b"), "draws text"),
+    (re.compile(r"\bXPLMDrawNumber\b"), "draws numbers"),
+    (re.compile(r"\bXPLMDebugString\b"), "writes log messages"),
+    (re.compile(r"\bXPLMSpeakString\b"), "speaks text"),
+    (re.compile(r"\bXPLMPlayPCM\w*\b"), "plays sound"),
+    (re.compile(r"\bXPLMSendMessageToPlugin\b"), "sends messages to other plugins"),
+    (re.compile(r"\bXPLMCommand\w+\b"), "runs simulator commands"),
+    (re.compile(r"\bXPLMWorldToLocal\b|\bXPLMLocalToWorld\b"), "converts coordinates"),
+    (re.compile(r"\bXPLMGetNthAircraftModel\b|\bXPLMCountAircraft\b"), "reads aircraft data"),
+    (re.compile(r"\bXPLMGetSystemPath\b|\bXPLMGetPrefsPath\b"), "reads X-Plane paths"),
+    (re.compile(r"\bXPLMReadDirectory\b|\bXPLMFindFirst\b"), "lists files"),
+)
+
+
+def heuristic_summary(unit: FunctionUnit, strings: dict[str, Any] | None = None) -> str:
+    """Describe one function in plain English from the APIs that it uses."""
+
+    strings = strings if isinstance(strings, dict) else {}
+    text = (unit.pseudocode or "") + "\n" + (unit.code or "")
+    datarefs = list(dict.fromkeys(
+        str(value) for value in strings.get("datarefs", []) if str(value) in text
+    ))
+    commands = list(dict.fromkeys(
+        str(value) for value in strings.get("commands", []) if str(value) in text
+    ))
+    clauses: list[str] = []
+    if datarefs:
+        noun = "DataRef" if len(datarefs) == 1 else "DataRefs"
+        verb = "Uses" if re.search(r"\bXPLM(?:Set|Write)Data\w*", text) else "Reads"
+        clauses.append(f"{verb} {len(datarefs)} {noun}")
+    for pattern, clause in _API_SUMMARY_CLAUSES:
+        if len(clauses) >= 4:
+            break
+        if datarefs and "DataRef values" in clause:
+            continue
+        if pattern.search(text) and clause not in clauses:
+            clauses.append(clause)
+    if commands and not any("command" in clause for clause in clauses):
+        clauses.append("handles " + (f"{len(commands)} command" + ("s" if len(commands) > 1 else "")))
+
+    entry = _ENTRY_POINT_SUMMARIES.get(unit.original_name) or _ENTRY_POINT_SUMMARIES.get(unit.name)
+    if entry:
+        return entry + ". " + " and ".join(clauses) + "." if clauses else entry + "."
+    if not clauses:
+        callees = len([name for name in unit.callees if name])
+        if callees:
+            return f"Helper function that calls {callees} other function(s); it makes no XPLM calls"
+        return "Small helper function; it makes no XPLM calls"
+    return " and ".join(clauses)
+
+
+def purpose_comment(summary: str) -> str:
+    """Return the one-line doc comment for one function, or an empty string."""
+
+    text = " ".join(str(summary or "").split())
+    return f"// Purpose: {text}" if text else ""
+
+
+def extract_purpose(text: str) -> str:
+    """Read a ``// Purpose:`` line that an LLM already added."""
+
+    match = _PURPOSE_RE.search(text or "")
+    return match.group(1).strip() if match else ""
 
 
 # ---------------------------------------------------------------------------
@@ -963,6 +1059,7 @@ class Reconstructor:
             unit.todo_count = int(record.get("todo_count", 0))
             unit.notes = [str(note) for note in record.get("notes", [])]
             unit.signature = str(record.get("signature", ""))
+            unit.summary = str(record.get("summary", ""))
         self.existing_report = data
 
     def _dependency_order(self) -> list[FunctionUnit]:
@@ -1058,6 +1155,7 @@ class Reconstructor:
         lines.append("}")
         unit.signature = signature
         unit.code = "\n".join(lines)
+        unit.summary = f"Pruned {label} library function, kept as a stub so callers still link"
         unit.status = "pruned"
         unit.todo_count = 0
         unit.notes.append(f"pruned: {label}")
@@ -1185,6 +1283,7 @@ class Reconstructor:
             'Return a JSON object with "code" (one complete function), "types" (a map of type names to C++ definitions),',
             'and "globals" (a map of shared variable names to C++ definitions). Use empty maps when appropriate.',
             "Preserve every branch, loop, calculation and XPLM call, including indirect callbacks passed as values.",
+            "Start the function with one line comment, in plain English: // Purpose: <what the function does in X-Plane>",
             "Keep the target function's name, parameter types and return type consistent with its call sites and ABI.",
             "No stubs, placeholder returns, guessed APIs, unresolved binary addresses, TODO bodies, or omitted logic.",
             "Only use an empty or constant-return body if that is the actual behavior in the input.",
@@ -1495,6 +1594,7 @@ class Reconstructor:
             "- Use uint8_t/uint16_t/uint32_t/uint64_t/intptr_t instead of undefined types.",
             "- Replace param_1/param_2 with meaningful names when the logic makes it clear.",
             "- Keep all original side effects: DataRef writes, command handling, callbacks, logs.",
+            "- Start the function with one line comment, in plain English: // Purpose: <what the function does in X-Plane>",
             "- Do not invent XPLM calls or globals that are not in the pseudocode.",
             "- Replace Ghidra LOCK()/UNLOCK() pseudo-calls with std::atomic or Interlocked* operations.",
             "- Never dereference a void pointer; cast it to a typed pointer first.",
@@ -1580,6 +1680,10 @@ class Reconstructor:
 
         cleaned = _sanitize_decompiler_calls(strip_fences(text))
         cleaned = "\n".join(line for line in cleaned.splitlines() if not line.strip().startswith("#include"))
+        purpose = extract_purpose(cleaned)
+        if purpose:
+            unit.summary = purpose
+        cleaned = "\n".join(line for line in cleaned.splitlines() if not _PURPOSE_RE.match(line))
         block = extract_function_block(cleaned, unit.original_name) or extract_function_block(cleaned, unit.name)
         if block is None:
             block = cleaned.strip()
@@ -1908,8 +2012,19 @@ class Reconstructor:
         for unit in ordered:
             start = _MARKER_START.format(name=unit.name, address=unit.address)
             end = _MARKER_END.format(name=unit.name)
-            lines.extend([start, unit.code, end, ""])
+            lines.append(start)
+            purpose = purpose_comment(self._summary_for(unit))
+            if purpose:
+                lines.append(purpose)
+            lines.extend([unit.code, end, ""])
         return "\n".join(lines).rstrip() + "\n"
+
+    def _summary_for(self, unit: FunctionUnit) -> str:
+        """Return the cached summary, or build one with the offline heuristic."""
+
+        if not unit.summary:
+            unit.summary = heuristic_summary(unit, self.manifest.get("strings", {}))
+        return unit.summary
 
     @staticmethod
     def _shared_section(field: str, declarations: dict[str, str]) -> str:
@@ -2048,7 +2163,12 @@ class Reconstructor:
         if start not in text or end not in text:
             return unit.code
         block = text.split(start, 1)[1].split(end, 1)[0]
-        unit.code = block.strip()
+        purpose = extract_purpose(block)
+        if purpose:
+            unit.summary = purpose
+        unit.code = "\n".join(
+            line for line in block.splitlines() if not _PURPOSE_RE.match(line)
+        ).strip()
         return unit.code
 
     def _update_report_after_repair(self, unit: FunctionUnit) -> None:
@@ -2103,7 +2223,11 @@ class Reconstructor:
         end = re.escape(_MARKER_END.format(name=unit.name))
         pattern = re.compile(start + r".*?" + end, re.DOTALL)
         body = unit.code if code is None else code
-        replacement = _MARKER_START.format(name=unit.name, address=unit.address) + "\n" + body + "\n" + _MARKER_END.format(name=unit.name)
+        purpose = purpose_comment(self._summary_for(unit))
+        replacement = _MARKER_START.format(name=unit.name, address=unit.address) + "\n"
+        if purpose:
+            replacement += purpose + "\n"
+        replacement += body + "\n" + _MARKER_END.format(name=unit.name)
         new_text, count = pattern.subn(lambda _match: replacement, text, count=1)
         if not count:
             return False
@@ -2176,3 +2300,275 @@ def reconstruct_project(
         filter_libraries=filter_libraries,
         cancel_event=cancel_event,
     ).reconstruct()
+
+
+# ---------------------------------------------------------------------------
+# On-demand function explanations
+# ---------------------------------------------------------------------------
+
+_EXPLANATION_SYSTEM_PROMPT = "\n".join([
+    "You explain one reconstructed X-Plane plugin function to a developer in plain English.",
+    "Return only a JSON object with these keys:",
+    '- "what_it_does": one or two short sentences that give the purpose of the function.',
+    '- "inputs_outputs": an array of short strings. Cover every parameter, the return value,',
+    "  and each DataRef that the function reads or writes.",
+    '- "steps": an array of short strings. Walk through the logic in order.',
+    "Use no Markdown and no text outside the JSON object.",
+])
+
+
+def explain_function(
+    project_dir: str | Path,
+    function_name: str,
+    llm: LLMClient | None = None,
+) -> dict[str, Any]:
+    """Return a cached or new plain-English explanation for one function."""
+
+    project = Path(project_dir)
+    report_path = project / "reconstruction_report.json"
+    report: dict[str, Any] = {}
+    if report_path.is_file():
+        try:
+            loaded = read_json(report_path)
+        except (OSError, ValueError):
+            loaded = {}
+        if isinstance(loaded, dict):
+            report = loaded
+    explanations = report.get("explanations")
+    if not isinstance(explanations, dict):
+        explanations = {}
+    cached = explanations.get(function_name)
+    if isinstance(cached, dict) and cached.get("what_it_does"):
+        return {**cached, "function": function_name, "cached": True}
+
+    reconstructor = Reconstructor(project)
+    unit = reconstructor.units_by_name.get(function_name) or next(
+        (item for item in reconstructor.units if item.original_name == function_name), None
+    )
+    if unit is None:
+        # The function may be outside the translated selection (for example a
+        # pruned helper). Read it from the decode output so it can still be
+        # explained.
+        graph_record = next(
+            (item for item in reconstructor.callgraph.get("functions", [])
+             if str(item.get("name")) == function_name),
+            None,
+        )
+        record = next(
+            (item for item in report.get("functions", [])
+             if str(item.get("name")) == function_name),
+            None,
+        )
+        if isinstance(graph_record, dict):
+            relative = str(graph_record.get("pseudocode") or "")
+            path = project / "decompiled" / relative if relative else None
+            unit = FunctionUnit(
+                name=sanitize_identifier(function_name),
+                original_name=function_name,
+                address=str(graph_record.get("address") or "0x0"),
+                order=int(graph_record.get("order", 0)),
+                is_entry_point=bool(graph_record.get("is_entry_point")),
+                pseudocode=read_text(path) if path is not None and path.is_file() else "",
+                pseudocode_path=relative,
+                callees=[str(item) for item in graph_record.get("callees", []) or []],
+                decoded_signature=str(graph_record.get("signature") or ""),
+                summary=str((record or {}).get("summary") or ""),
+            )
+    if unit is None:
+        raise ProjectLayoutError(
+            f"Function {function_name} is not in this project. Run Reconstruct first."
+        )
+    code = reconstructor._read_unit_code(unit)
+    hints = reconstructor._hints_for(unit)
+    callers = sorted({
+        str(edge.get("from")) for edge in reconstructor.callgraph.get("edges", [])
+        if str(edge.get("to")) in {unit.original_name, unit.name} and edge.get("from")
+    })
+    callees = list(dict.fromkeys(str(name) for name in unit.callees if name))
+
+    client = llm
+    provider = "none"
+    model = ""
+    explanation: dict[str, Any] | None = None
+    note = ""
+    if client is not None and client.available:
+        provider, model = client.config.provider, client.config.model
+        try:
+            explanation = _llm_explanation(client, reconstructor, unit, code, callers, callees)
+        except LLMError as exc:
+            note = f"The LLM could not explain this function: {exc}"
+    if explanation is None:
+        explanation = _offline_explanation(reconstructor, unit, code)
+        if not note:
+            note = (
+                "No LLM provider is configured, so this explanation comes from "
+                "the signature, DataRefs and pseudocode."
+            )
+
+    result = {
+        "function": unit.name,
+        "summary": reconstructor._summary_for(unit),
+        "source": explanation["source"],
+        "provider": provider,
+        "model": model,
+        "what_it_does": explanation["what_it_does"],
+        "inputs_outputs": explanation["inputs_outputs"],
+        "steps": explanation["steps"],
+        "note": explanation.get("note") or note,
+        "pseudocode": unit.pseudocode_path,
+        "callers": callers[:12],
+        "callees": callees[:12],
+        "datarefs": hints["datarefs"],
+        "commands": hints["commands"],
+    }
+    explanations[unit.name] = result
+    report.setdefault("schema_version", 1)
+    report.setdefault("generated_at", utc_now_iso())
+    report["explanations"] = explanations
+    write_json(report_path, report)
+    return {**result, "cached": False}
+
+
+def _llm_explanation(
+    client: LLMClient,
+    reconstructor: Reconstructor,
+    unit: FunctionUnit,
+    code: str,
+    callers: list[str],
+    callees: list[str],
+) -> dict[str, Any]:
+    """Ask the configured LLM for a structured explanation of one function."""
+
+    hints = reconstructor._hints_for(unit)
+    signature = unit.signature or unit.decoded_signature or code.split("{", 1)[0].strip()
+    user = "\n".join([
+        f"Function: {unit.original_name}",
+        f"Current summary: {reconstructor._summary_for(unit)}",
+        f"Signature: {signature}",
+        f"Callers: {', '.join(callers) or 'none'}",
+        f"Callees: {', '.join(callees) or 'none'}",
+        "DataRefs: " + (", ".join(hints["datarefs"]) or "none"),
+        "Commands: " + (", ".join(hints["commands"]) or "none"),
+        "Strings: " + (", ".join(repr(value) for value in hints["literals"]) or "none"),
+        "",
+        "Reconstructed C++:",
+        truncate(code, 8000) or "(not available)",
+        "",
+        "Ghidra pseudocode:",
+        truncate(unit.pseudocode, 8000) or "(not available)",
+    ])
+    answer = client.complete_json(_EXPLANATION_SYSTEM_PROMPT, user)
+    what = str(answer.get("what_it_does") or "").strip()
+    if not what:
+        raise LLMError("the explanation did not contain a what_it_does overview.")
+    return {
+        "what_it_does": what,
+        "inputs_outputs": _string_list(answer.get("inputs_outputs")),
+        "steps": _string_list(answer.get("steps")),
+        "source": "llm",
+        "note": "",
+    }
+
+
+def _string_list(value: Any, limit: int = 30) -> list[str]:
+    """Normalize a string or an array from the LLM into a short list."""
+
+    if isinstance(value, str):
+        items = value.splitlines()
+    elif isinstance(value, list):
+        items = [str(item) for item in value]
+    else:
+        items = []
+    cleaned = []
+    for item in items:
+        text = " ".join(item.split()).lstrip("-*0123456789. ").strip()
+        if text:
+            cleaned.append(text)
+    return cleaned[:limit]
+
+
+def _signature_parts(signature: str, name: str) -> tuple[str, list[str]]:
+    """Return ``(return_type, parameter_names)`` for a generated signature."""
+
+    head = (signature or "").split("(", 1)[0].strip()
+    match = re.search(r"\b" + re.escape(name) + r"\b", head)
+    if match:
+        head = head[: match.start()]
+    tokens = head.split()
+    return_type = tokens[-1] if tokens else "void"
+    parameters: list[str] = []
+    group = re.search(r"\((.*)\)", signature or "")
+    if group:
+        for chunk in group.group(1).split(","):
+            chunk = chunk.strip()
+            if not chunk or chunk == "void":
+                continue
+            parts = chunk.split()
+            if parts:
+                parameters.append(parts[-1].lstrip("*"))
+    return return_type, parameters
+
+
+def _dataref_written(pseudocode: str, value: str) -> bool:
+    """True when a DataRef string sits near an XPLM write call."""
+
+    index = pseudocode.find(value)
+    while index != -1:
+        window = pseudocode[max(0, index - 160): index + len(value) + 160]
+        if re.search(r"\bXPLM(?:Set|Write)Data\w*", window):
+            return True
+        index = pseudocode.find(value, index + 1)
+    return False
+
+
+def _offline_steps(pseudocode: str) -> list[str]:
+    """Pick the important pseudocode lines as a simple walkthrough."""
+
+    steps: list[str] = []
+    pattern = re.compile(
+        r"\bXPLM[A-Z]\w*|\bif\b|\belse\b|\bswitch\b|\bcase\b|\bfor\b|\bwhile\b|"
+        r"\breturn\b|\bDAT_|\bPTR_"
+    )
+    for line in (pseudocode or "").splitlines():
+        stripped = " ".join(line.split())
+        if not stripped or stripped in {"{", "}"} or not pattern.search(stripped):
+            continue
+        if stripped in steps:
+            continue
+        steps.append(truncate(stripped, 140))
+        if len(steps) >= 12:
+            break
+    return steps or ["No step details were found in the pseudocode."]
+
+
+def _offline_explanation(
+    reconstructor: Reconstructor,
+    unit: FunctionUnit,
+    code: str,
+) -> dict[str, Any]:
+    """Build a static explanation without an LLM provider."""
+
+    hints = reconstructor._hints_for(unit)
+    signature = unit.signature or unit.decoded_signature or code.split("{", 1)[0].strip()
+    return_type, parameters = _signature_parts(signature, unit.name)
+    datarefs = list(dict.fromkeys(hints["datarefs"]))
+    writes = [value for value in datarefs if _dataref_written(unit.pseudocode, value)]
+    reads = [value for value in datarefs if value not in writes]
+    inputs_outputs = [
+        "Parameters: " + (", ".join(parameters) or "none") + ".",
+        "Returns nothing (void)." if return_type == "void" else f"Returns {return_type}.",
+    ]
+    if reads:
+        inputs_outputs.append("Reads DataRefs: " + ", ".join(reads) + ".")
+    if writes:
+        inputs_outputs.append("Writes DataRefs: " + ", ".join(writes) + ".")
+    commands = list(dict.fromkeys(hints["commands"]))
+    if commands:
+        inputs_outputs.append("Uses commands: " + ", ".join(commands) + ".")
+    return {
+        "what_it_does": reconstructor._summary_for(unit),
+        "inputs_outputs": inputs_outputs,
+        "steps": _offline_steps(unit.pseudocode),
+        "source": "offline",
+        "note": "",
+    }
